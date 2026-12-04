@@ -72,4 +72,24 @@ class DuoShaderMappingTest {
         assertEquals(0f, DuoShader.coverTiltForHinge(0f, config, swapHinge = 2f), 0.01f)
         assertTrue(DuoShader.tiltForHinge(90f, config, swapHinge = 400f) > 0f)
     }
+
+    @Test
+    fun `phone tilt stays clear in deadzone and reaches full tilt at sensitivity angle`() {
+        assertEquals(0f, DuoShader.tiltForPhoneTilt(0f, config), 0.01f)
+        assertEquals(0f, DuoShader.tiltForPhoneTilt(DuoShader.TILT_DEADZONE_DEG, config), 0.01f)
+        val mid = DuoShader.tiltForPhoneTilt(20f, config)
+        assertTrue("mid phone tilt produces partial frost: $mid", mid in 10f..35f)
+        assertEquals(DuoShader.MAX_TILT, DuoShader.tiltForPhoneTilt(config.tiltSensitivityDeg, config), 0.01f)
+        assertEquals(DuoShader.MAX_TILT, DuoShader.tiltForPhoneTilt(80f, config), 0.01f)
+        assertEquals(0f, DuoShader.tiltForPhoneTilt(Float.NaN, config), 0.01f)
+    }
+
+    @Test
+    fun `inputMode useTilt defaults to tilt without hinge sensor and respects overrides`() {
+        assertTrue(DuoConfig(inputMode = com.duoopen.settings.InputMode.AUTO).useTilt(hasHingeSensor = false))
+        assertTrue(!DuoConfig(inputMode = com.duoopen.settings.InputMode.AUTO).useTilt(hasHingeSensor = true))
+        assertTrue(DuoConfig(inputMode = com.duoopen.settings.InputMode.TILT).useTilt(hasHingeSensor = true))
+        assertTrue(!DuoConfig(inputMode = com.duoopen.settings.InputMode.HINGE).useTilt(hasHingeSensor = true))
+        assertTrue(DuoConfig(inputMode = com.duoopen.settings.InputMode.HINGE).useTilt(hasHingeSensor = false))
+    }
 }

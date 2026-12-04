@@ -47,6 +47,11 @@ object OverlayFeature {
         return true
     }
 
+    /** Recenters the overlay service's neutral phone-tilt pose if running. */
+    fun recenterTilt() {
+        FoldOverlayService.instance?.recenterTilt()
+    }
+
     // ---- Shizuku mode --------------------------------------------------------
 
     /** Human-readable Shizuku state, live. */

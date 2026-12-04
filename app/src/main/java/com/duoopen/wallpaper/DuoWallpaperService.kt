@@ -9,10 +9,14 @@ import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.service.wallpaper.WallpaperService
 import android.util.Log
+import android.view.Surface
 import android.view.SurfaceHolder
 import com.duoopen.fold.DuoShader
 import com.duoopen.fold.HingeAngleSource
+import com.duoopen.fold.PhoneTiltSource
 import com.duoopen.fold.TiltFollower
+import com.duoopen.fold.TiltSample
+import com.duoopen.fold.VectorTiltFollower
 import com.duoopen.fold.isInnerPanel
 import com.duoopen.overlay.OverlayState
 import com.duoopen.settings.DuoConfig
@@ -24,14 +28,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Live wallpaper that plays the Duo frosted-glass fold whenever the inner
- * display is partly folded: the wallpaper image sits on the flat plane, the
- * moving half of the screen acts as a glass pane hinged at the crease, and the
- * image settles into focus as the hinge reaches flat.
+ * Live wallpaper that plays the Duo frosted-glass effect driven either by a
+ * foldable's hinge angle (on the inner panel) or by tilting the phone in any
+ * direction (on any phone — slab or foldable).
  *
- * Draws only on hinge movement / surface changes (no idle frames). On the
- * cover screen (tall, narrow) the image is drawn plain, and while the
- * full-screen overlay is running it steps aside so nothing is frosted twice.
+ * Draws only on motion / surface changes (no idle frames), stops the motion
+ * sensor whenever the wallpaper isn't visible, and steps aside while the
+ * full-screen overlay is running so nothing is frosted twice.
  */
 class DuoWallpaperService : WallpaperService() {
 
@@ -41,11 +44,18 @@ class DuoWallpaperService : WallpaperService() {
         private val scope = MainScope()
         private val context = this@DuoWallpaperService
         private val hinge = HingeAngleSource(context, ::onHingeAngle)
+        private val phoneTilt = PhoneTiltSource(
+            context = context,
+            displayRotation = { displayContext?.display?.rotation ?: Surface.ROTATION_0 },
+            onTilt = ::onPhoneTilt,
+        )
         private val foldShader: RuntimeShader? = DuoShader.create(context)
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         private val follower = TiltFollower { draw() }
+        private val vectorFollower = VectorTiltFollower { draw() }
 
         private var config: DuoConfig = DuoSettings.config.value
+        private var useTilt = config.useTilt(hinge.sensor != null)
         private var bitmap: Bitmap? = null
         private var bitmapVersion = -1L
         private var imageShader: BitmapShader? = null
@@ -59,35 +69,46 @@ class DuoWallpaperService : WallpaperService() {
             super.onCreate(surfaceHolder)
             setOffsetNotificationsEnabled(false)
             displayContext?.let { pxPerMm = DuoShader.pxPerMm(it) }
-            // Listen for the engine's whole life, not just while visible: the
-            // OnePlus Open's hinge HAL sends nothing on registration, so a
-            // listener started at unfold time would miss a fast open entirely.
-            // It's on-change, so it's silent unless the hinge actually moves.
-            hinge.start()
+            syncSensors()
             scope.launch {
                 DuoSettings.config.collect { c ->
                     config = c
                     if (c.imageVersion != bitmapVersion) loadImage(c.imageVersion)
-                    follower.snap(tiltFor(hinge.lastAngle))
+                    syncSensors()
+                    if (!useTilt) follower.snap(tiltFor(hinge.lastAngle))
                     draw()
                 }
             }
-            scope.launch { OverlayState.running.collect { draw() } }
+            scope.launch {
+                OverlayState.running.collect {
+                    syncSensors()
+                    draw()
+                }
+            }
         }
 
         override fun onDestroy() {
             hinge.stop()
+            phoneTilt.stop()
             follower.cancel()
+            vectorFollower.cancel()
             scope.cancel()
             super.onDestroy()
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
+            syncSensors()
             if (visible) {
-                follower.snap(follower.target)
+                if (useTilt) {
+                    vectorFollower.snapFlat()
+                    phoneTilt.recenter()
+                } else {
+                    follower.snap(follower.target)
+                }
                 draw()
             } else {
                 follower.cancel()
+                vectorFollower.cancel()
             }
         }
 
@@ -98,19 +119,52 @@ class DuoWallpaperService : WallpaperService() {
             height = h.toFloat()
             displayContext?.let { pxPerMm = DuoShader.pxPerMm(it) }
             rebuildImageShader()
+            syncSensors()
             // Folded -> unfolding swaps panels: start from the current hinge
             // pose instead of animating in from a stale value.
-            follower.snap(follower.target)
+            if (useTilt) {
+                vectorFollower.snapFlat()
+            } else {
+                follower.snap(follower.target)
+            }
             draw()
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             surfaceReady = false
             follower.cancel()
+            vectorFollower.cancel()
+            phoneTilt.stop()
             super.onSurfaceDestroyed(holder)
         }
 
+        private fun syncSensors() {
+            val wantTilt = config.useTilt(hinge.sensor != null)
+            phoneTilt.autoRecenter = config.tiltAutoRecenter
+            if (wantTilt != useTilt) {
+                useTilt = wantTilt
+                follower.snap(0f)
+                vectorFollower.snapFlat()
+            }
+            if (useTilt) {
+                hinge.stop()
+                if (isVisible && surfaceReady && !OverlayState.running.value) {
+                    phoneTilt.start()
+                } else {
+                    phoneTilt.stop()
+                    vectorFollower.snapFlat()
+                }
+            } else {
+                phoneTilt.stop()
+                // Listen for the engine's whole life in hinge mode: the
+                // OnePlus Open's hinge HAL sends nothing on registration, so a
+                // listener started at unfold time would miss a fast open.
+                hinge.start()
+            }
+        }
+
         private fun onHingeAngle(angle: Float) {
+            if (useTilt) return
             if (isInner() && isVisible && surfaceReady) {
                 // Re-read the hinge every frame: a little lead on a fine
                 // sensor, the tracked glide between a sparse source's readings.
@@ -118,6 +172,12 @@ class DuoWallpaperService : WallpaperService() {
             } else {
                 follower.snap(tiltFor(angle))
             }
+        }
+
+        private fun onPhoneTilt(sample: TiltSample) {
+            if (!useTilt || !isVisible || !surfaceReady || OverlayState.running.value) return
+            val tilt = DuoShader.tiltForPhoneTilt(sample.angleDeg, config)
+            vectorFollower.setTarget(tilt, sample.dirX, sample.dirY)
         }
 
         private fun tiltFor(angle: Float): Float =
@@ -164,14 +224,28 @@ class DuoWallpaperService : WallpaperService() {
                 canvas.drawColor(Color.BLACK)
                 val image = imageShader ?: return
                 val shader = foldShader
-                val tilt = if (isInner() && !OverlayState.running.value) follower.current else 0f
-                if (shader == null || tilt < DuoShader.FLAT_EPSILON) {
+                val overlayActive = OverlayState.running.value
+                if (shader == null || overlayActive) {
                     paint.shader = image
+                } else if (useTilt) {
+                    val st = vectorFollower.current
+                    if (st.tiltDegrees < DuoShader.FLAT_EPSILON) {
+                        paint.shader = image
+                    } else {
+                        DuoShader.setTiltUniforms(shader, width, height, st, config, pxPerMm)
+                        shader.setInputShader("content", image)
+                        paint.shader = shader
+                    }
                 } else {
-                    val fold = DuoShader.centeredFold(width, height, config.foldSplitsLong)
-                    DuoShader.setUniforms(shader, width, height, tilt, config, pxPerMm, fold)
-                    shader.setInputShader("content", image)
-                    paint.shader = shader
+                    val tilt = if (isInner()) follower.current else 0f
+                    if (tilt < DuoShader.FLAT_EPSILON) {
+                        paint.shader = image
+                    } else {
+                        val fold = DuoShader.centeredFold(width, height, config.foldSplitsLong)
+                        DuoShader.setUniforms(shader, width, height, tilt, config, pxPerMm, fold)
+                        shader.setInputShader("content", image)
+                        paint.shader = shader
+                    }
                 }
                 canvas.drawRect(0f, 0f, width, height, paint)
             } finally {

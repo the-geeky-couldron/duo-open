@@ -35,28 +35,39 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.duoopen.fold.HingeAngleSource
 import com.duoopen.fold.HingeProfile
+import com.duoopen.fold.PhoneTiltSource
+import com.duoopen.fold.ScreenTilt
 import com.duoopen.settings.DuoConfig
 import com.duoopen.settings.DuoSettings
+import com.duoopen.settings.InputMode
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
  * Settings, top to bottom in the order a new user needs them: where the
- * effect plays → how it's drawn → what it looks like → which parts move →
- * the wallpaper image → the hinge sensor (diagnostics). A modal sheet is its
- * own window, so it stays crisp while the screen behind it folds.
+ * effect plays → what drives it (phone tilt or hinge) → how it's drawn →
+ * what it looks like → which parts move (hinge mode) → wallpaper image →
+ * Shizuku / diagnostics. A modal sheet is its own window, so it stays crisp
+ * while the screen behind it frosts.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ControlSheet(
     config: DuoConfig,
     hinge: HingeAngleSource,
+    phoneTilt: PhoneTiltSource,
+    useTilt: Boolean,
     hingeAngle: Float,
     paneTilt: Float,
+    phoneTiltAngle: Float,
+    screenTilt: ScreenTilt,
     simulate: Boolean,
     onSimulateChange: (Boolean) -> Unit,
     simulatedAngle: Float,
     onSimulatedAngleChange: (Float) -> Unit,
+    simulatedTilt: Float,
+    onSimulatedTiltChange: (Float) -> Unit,
+    onRecenter: () -> Unit,
     onPickImage: () -> Unit,
     onDefaultImage: () -> Unit,
     onSetWallpaper: () -> Unit,
@@ -81,12 +92,18 @@ fun ControlSheet(
     onDismiss: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
-    val hasSensor = hinge.sensor != null
+    val hasHingeSensor = hinge.sensor != null
+    val hasTiltSensor = phoneTilt.hasSensor
     // The sensor line isn't Compose state; poll it while the sheet is up.
-    val sensorStatus by produceState(hinge.statusText(), hinge) {
+    val sensorStatus by produceState(
+        if (useTilt) phoneTilt.statusText() else hinge.statusText(),
+        hinge,
+        phoneTilt,
+        useTilt,
+    ) {
         while (true) {
             delay(250)
-            value = hinge.statusText()
+            value = if (useTilt) phoneTilt.statusText() else hinge.statusText()
         }
     }
     var showGuide by remember { mutableStateOf(false) }
@@ -116,7 +133,7 @@ fun ControlSheet(
                     Column(Modifier.weight(1f)) {
                         Text("Whole screen", style = MaterialTheme.typography.titleSmall)
                         Hint(
-                            if (overlayEnabled) "On. Folds everything — your wallpaper, icons, lock screen, open apps."
+                            if (overlayEnabled) "On. Frosts everything — your wallpaper, icons, lock screen, open apps."
                             else "Off. Needs the accessibility service “Duo Open full-screen fold”.",
                         )
                     }
@@ -138,19 +155,63 @@ fun ControlSheet(
                     Text("Wallpaper only", style = MaterialTheme.typography.titleSmall)
                     Hint(
                         when {
-                            wallpaperActive -> "Active. The home and lock screen wallpaper folds; icons stay sharp."
-                            overlayAvailable -> "Alternative that needs no accessibility service. Only the wallpaper folds."
-                            else -> "This edition folds the home and lock screen wallpaper; icons and apps stay sharp."
+                            wallpaperActive -> "Active. The home and lock screen wallpaper reacts; icons stay sharp."
+                            overlayAvailable -> "Alternative that needs no accessibility service. Only the wallpaper reacts."
+                            else -> "This edition plays on the home and lock screen wallpaper; icons and apps stay sharp."
                         },
                     )
                 }
                 OutlinedButton(onClick = onSetWallpaper) { Text(if (wallpaperActive) "Change" else "Set") }
             }
 
+            // 1b. Input mode (Phone tilt vs Hinge) -----------------------------
+            Divider()
+            Section("What drives it")
+            Choice(
+                options = listOf(
+                    InputMode.AUTO to "Auto",
+                    InputMode.TILT to "Phone tilt",
+                    InputMode.HINGE to "Hinge",
+                ),
+                selected = config.inputMode,
+                enabled = { it != InputMode.HINGE || hasHingeSensor },
+                onSelect = { mode -> DuoSettings.update { it.copy(inputMode = mode) } },
+            )
+            Hint(
+                when {
+                    !hasHingeSensor -> "No hinge sensor on this phone — reacting to tilting the phone left or right."
+                    useTilt -> "Reacting to tilting the phone left or right instead of the hinge."
+                    else -> "Following the foldable's hinge angle. Switch to Phone tilt anytime to react to tilting instead."
+                },
+            )
+            if (useTilt) {
+                Spacer(Modifier.height(10.dp))
+                LabeledSlider(
+                    label = "Tilt range",
+                    hint = "How far you tilt the phone from your holding angle to reach full frost.",
+                    valueText = "${config.tiltSensitivityDeg.roundToInt()}°",
+                    value = config.tiltSensitivityDeg,
+                    onValueChange = { v -> DuoSettings.update { it.copy(tiltSensitivityDeg = v) } },
+                    range = 15f..60f,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-recenter", style = MaterialTheme.typography.titleSmall)
+                        Hint("Smoothly adopts your new holding angle as clear when you pause.")
+                    }
+                    Switch(
+                        checked = config.tiltAutoRecenter,
+                        onCheckedChange = { v -> DuoSettings.update { it.copy(tiltAutoRecenter = v) } },
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = onRecenter) { Text("Set current angle as flat") }
+            }
+
             // 2. How it's drawn -------------------------------------------------
             if (overlayAvailable) {
                 Divider()
-                Section("How it's drawn", "Applies to the whole-screen fold.")
+                Section("How it's drawn", "Applies to the whole-screen effect.")
                 Choice(
                     options = listOf(false to "Snapshot", true to "Live blur"),
                     selected = config.liveBlur,
@@ -159,30 +220,32 @@ fun ControlSheet(
                 )
                 Hint(
                     if (config.liveBlur && liveBlurSupported) {
-                        "Blurs the real screen with the system blur, live. No screenshot, no delay after the panel switches, " +
+                        "Blurs the real screen with the system blur, live. No screenshot, no delay, " +
                             "and content keeps moving. The frost is stepped and there is no perspective bend."
                     } else {
-                        "Takes one screenshot per fold and bends it like glass. Smooth frost and perspective, " +
-                            "but the picture is frozen while it plays and there is a short delay after a panel switches on."
+                        "Takes a screenshot when motion starts and bends it like glass. Smooth frost and perspective, " +
+                            "but the picture is frozen while it plays unless Shizuku fast live capture is enabled."
                     },
                 )
                 if (!liveBlurSupported) {
                     Hint("Live blur isn't available: this device has window blur turned off.", warn = true)
                 }
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Start instantly after a screen switches on", style = MaterialTheme.typography.titleSmall)
-                        Hint(
-                            "Begins from that screen's last picture and swaps in a fresh capture ~0.3 s later. " +
-                                "Off: waits for the fresh capture, so the frost appears late. Snapshot mode only.",
+                if (!useTilt) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Start instantly after a screen switches on", style = MaterialTheme.typography.titleSmall)
+                            Hint(
+                                "Begins from that screen's last picture and swaps in a fresh capture ~0.3 s later. " +
+                                    "Off: waits for the fresh capture, so the frost appears late. Snapshot mode only.",
+                            )
+                        }
+                        Switch(
+                            checked = config.instantStart,
+                            onCheckedChange = { v -> DuoSettings.update { it.copy(instantStart = v) } },
+                            enabled = !(config.liveBlur && liveBlurSupported),
                         )
                     }
-                    Switch(
-                        checked = config.instantStart,
-                        onCheckedChange = { v -> DuoSettings.update { it.copy(instantStart = v) } },
-                        enabled = !(config.liveBlur && liveBlurSupported),
-                    )
                 }
             }
 
@@ -191,7 +254,7 @@ fun ControlSheet(
             Section("Look")
             LabeledSlider(
                 label = "Strength",
-                hint = "How heavy the frost gets. 1× follows the real hinge angle.",
+                hint = if (useTilt) "How heavy the frost gets as you tilt." else "How heavy the frost gets. 1× follows the real hinge angle.",
                 valueText = "%.2f×".format(config.intensity),
                 value = config.intensity,
                 onValueChange = { v -> DuoSettings.update { it.copy(intensity = v) } },
@@ -199,7 +262,7 @@ fun ControlSheet(
             )
             LabeledSlider(
                 label = "Frost",
-                hint = "How quickly the blur grows away from the crease.",
+                hint = if (useTilt) "How quickly the blur grows across the glass." else "How quickly the blur grows away from the crease.",
                 valueText = "%.2f".format(config.blurSpread),
                 value = config.blurSpread,
                 onValueChange = { v -> DuoSettings.update { it.copy(blurSpread = v) } },
@@ -224,36 +287,38 @@ fun ControlSheet(
             )
             TextButton(onClick = DuoSettings::resetTuning) { Text("Reset look") }
 
-            // 4. Which parts move ----------------------------------------------
-            Divider()
-            Section("Which parts move")
-            Text("Inner screen: half that swings", style = MaterialTheme.typography.titleSmall)
-            Hint("Pick the half you don't hold. It frosts; the crease stays sharp.")
-            Choice(
-                options = listOf(-1 to "Left", 1 to "Right", 0 to "Both"),
-                selected = config.movingSide,
-                onSelect = { side -> DuoSettings.update { it.copy(movingSide = side) } },
-            )
-            Spacer(Modifier.height(8.dp))
-            Text("Cover screen: frost comes from", style = MaterialTheme.typography.titleSmall)
-            Hint("Which edge frosts first as you start opening; it clears the same way on closing.")
-            Choice(
-                options = listOf(true to "Right edge", false to "Left edge"),
-                selected = config.coverFrostFromRight,
-                onSelect = { v -> DuoSettings.update { it.copy(coverFrostFromRight = v) } },
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Crease runs across the ${if (config.foldSplitsLong) "long" else "short"} side", style = MaterialTheme.typography.titleSmall)
-                    Hint("Detected automatically. Flip only if the crease appears in the wrong place.")
+            // 4. Which parts move (hinge mode only) ----------------------------
+            if (!useTilt) {
+                Divider()
+                Section("Which parts move")
+                Text("Inner screen: half that swings", style = MaterialTheme.typography.titleSmall)
+                Hint("Pick the half you don't hold. It frosts; the crease stays sharp.")
+                Choice(
+                    options = listOf(-1 to "Left", 1 to "Right", 0 to "Both"),
+                    selected = config.movingSide,
+                    onSelect = { side -> DuoSettings.update { it.copy(movingSide = side) } },
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("Cover screen: frost comes from", style = MaterialTheme.typography.titleSmall)
+                Hint("Which edge frosts first as you start opening; it clears the same way on closing.")
+                Choice(
+                    options = listOf(true to "Right edge", false to "Left edge"),
+                    selected = config.coverFrostFromRight,
+                    onSelect = { v -> DuoSettings.update { it.copy(coverFrostFromRight = v) } },
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Crease runs across the ${if (config.foldSplitsLong) "long" else "short"} side", style = MaterialTheme.typography.titleSmall)
+                        Hint("Detected automatically. Flip only if the crease appears in the wrong place.")
+                    }
+                    TextButton(onClick = { DuoSettings.update { it.copy(foldSplitsLong = !it.foldSplitsLong) } }) { Text("Flip") }
                 }
-                TextButton(onClick = { DuoSettings.update { it.copy(foldSplitsLong = !it.foldSplitsLong) } }) { Text("Flip") }
             }
 
             // 5. Wallpaper image ----------------------------------------------
             Divider()
-            Section("Wallpaper image", "Only used by the wallpaper mode and this preview. The whole-screen fold uses whatever is on screen.")
+            Section("Wallpaper image", "Only used by the wallpaper mode and this preview. The whole-screen effect uses whatever is on screen.")
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton(onClick = onPickImage, modifier = Modifier.weight(1f)) { Text("Choose image") }
                 OutlinedButton(onClick = onDefaultImage, modifier = Modifier.weight(1f)) { Text("Use default") }
@@ -264,9 +329,14 @@ fun ControlSheet(
                 Divider()
                 Section(
                     "Shizuku mode (optional)",
-                    "Shizuku gives apps ADB-level helpers without root. With it, Duo Open captures the screen " +
-                        "with no rate limit and keeps the picture under the frost live, and on Samsung foldables " +
-                        "reads the real hinge angle (from the system's own sensor log) instead of just 0° / 90° / 180°.",
+                    if (useTilt) {
+                        "Shizuku gives apps ADB-level helpers without root. With it, Duo Open captures the screen " +
+                            "with no rate limit and keeps the picture under the frosted glass live while you tilt."
+                    } else {
+                        "Shizuku gives apps ADB-level helpers without root. With it, Duo Open captures the screen " +
+                            "with no rate limit and keeps the picture under the frost live, and on Samsung foldables " +
+                            "reads the real hinge angle (from the system's own sensor log) instead of just 0° / 90° / 180°."
+                    },
                 )
                 Hint(shizukuStatus, warn = !shizukuReady)
                 Spacer(Modifier.height(6.dp))
@@ -283,80 +353,115 @@ fun ControlSheet(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Fast live capture", style = MaterialTheme.typography.titleSmall)
-                            Hint("Screen captured through Shizuku: instant after a panel switches, and the content under the frost keeps moving.")
+                            Hint("Screen captured through Shizuku: instant capture, and the content under the frost keeps moving.")
                         }
                         Switch(checked = config.shizukuCapture, onCheckedChange = { v -> DuoSettings.update { it.copy(shizukuCapture = v) } })
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Continuous hinge angle (Samsung)", style = MaterialTheme.typography.titleSmall)
-                            Hint(
-                                "Samsung's own hinge sensors are read from the system log: a reading every ~5°, tracked in between, " +
-                                    "nothing to set up. " +
-                                    (if (foldWallpaperActive) "The Fold interactive wallpaper is set too, so 1° readings come from it while it's visible. "
-                                    else "Optional extra: Samsung's built-in “Fold interactive” wallpaper as the home wallpaper adds 1° readings while it's visible. ") +
-                                    angleFeedStatus(),
-                            )
+                    if (!useTilt && hasHingeSensor) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Continuous hinge angle (Samsung)", style = MaterialTheme.typography.titleSmall)
+                                Hint(
+                                    "Samsung's own hinge sensors are read from the system log: a reading every ~5°, tracked in between, " +
+                                        "nothing to set up. " +
+                                        (if (foldWallpaperActive) "The Fold interactive wallpaper is set too, so 1° readings come from it while it's visible. "
+                                        else "Optional extra: Samsung's built-in “Fold interactive” wallpaper as the home wallpaper adds 1° readings while it's visible. ") +
+                                        angleFeedStatus(),
+                                )
+                            }
+                            Switch(checked = config.shizukuAngle, onCheckedChange = { v -> DuoSettings.update { it.copy(shizukuAngle = v) } })
                         }
-                        Switch(checked = config.shizukuAngle, onCheckedChange = { v -> DuoSettings.update { it.copy(shizukuAngle = v) } })
-                    }
-                    if (!foldWallpaperActive) {
-                        TextButton(onClick = onOpenWallpaperSettings) { Text("Open wallpaper settings (optional)") }
+                        if (!foldWallpaperActive) {
+                            TextButton(onClick = onOpenWallpaperSettings) { Text("Open wallpaper settings (optional)") }
+                        }
                     }
                 }
             }
 
-            // 6. Both screens at once ------------------------------------------
-            Divider()
-            Section(
-                "Both screens at once (experimental)",
-                "Some foldables can light the cover screen while the inner screen is in use. " +
-                    "Turn this on with the phone open, then fold it: the whole-screen fold runs on both panels with no gap.",
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Hint(dualStatus, modifier = Modifier.weight(1f))
-                Switch(checked = dualActive, onCheckedChange = onDualChange, enabled = dualStatus.startsWith("Available") || dualActive)
+            // 6. Both screens at once (foldables only) -------------------------
+            if (hasHingeSensor || dualActive || dualStatus.startsWith("Available")) {
+                Divider()
+                Section(
+                    "Both screens at once (experimental)",
+                    "Some foldables can light the cover screen while the inner screen is in use. " +
+                        "Turn this on with the phone open, then fold it: the whole-screen fold runs on both panels with no gap.",
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Hint(dualStatus, modifier = Modifier.weight(1f))
+                    Switch(checked = dualActive, onCheckedChange = onDualChange, enabled = dualStatus.startsWith("Available") || dualActive)
+                }
             }
 
-            // 7. Hinge sensor -------------------------------------------------
+            // 7. Sensor diagnostics -------------------------------------------
             Divider()
-            Section("Hinge sensor", "Diagnostics. Nothing here changes the look.")
+            Section(if (useTilt) "Motion sensor" else "Hinge sensor", "Diagnostics. Nothing here changes the look.")
             Hint(sensorStatus)
-            if (hasSensor && hinge.stopsOnly) {
-                Hint(
-                    "This sensor only reports 0°, 90° and 180° (Samsung locks the continuous one to system apps), so the " +
-                        "fold plays as a short animation at each stop instead of tracking your hand" +
-                        (if (hinge.posture != null) ", helped by the system's fold posture (opening is noticed before the first 90°)" else "") +
-                        ". Shizuku mode above reads the real angle.",
-                    warn = true,
-                )
-            }
-            Hint("Hinge ${if (hingeAngle.isNaN()) "—" else "${hingeAngle.roundToInt()}°"}  ·  pane tilt %.1f°".format(paneTilt))
-            Hint("Learned: ${HingeProfile.summary()}.")
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Simulate the hinge", style = MaterialTheme.typography.titleSmall)
-                    Hint("Drive the preview above with a slider instead of the real hinge.")
+            if (useTilt) {
+                if (!hasTiltSensor) {
+                    Hint("No motion sensor found on this device; use the slider below to preview.", warn = true)
+                } else if (!phoneTilt.usesQuaternion) {
+                    Hint("Using gravity fallback (no gyroscope detected). Left/right roll works best when the phone isn't completely vertical.", warn = true)
                 }
-                Switch(checked = simulate, onCheckedChange = onSimulateChange, enabled = hasSensor)
-            }
-            if (simulate) {
-                LabeledSlider(
-                    label = "Hinge angle",
-                    hint = null,
-                    valueText = "${simulatedAngle.roundToInt()}°",
-                    value = simulatedAngle,
-                    onValueChange = onSimulatedAngleChange,
-                    range = 60f..180f,
-                )
-            }
-            Row {
-                TextButton(onClick = { clipboard.setText(AnnotatedString(hinge.report())) }) {
-                    Text("Copy sensor report")
+                Hint("Phone tilt ${phoneTiltAngle.roundToInt()}°  ·  glass tilt %.1f°".format(screenTilt.tiltDegrees))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Simulate tilt", style = MaterialTheme.typography.titleSmall)
+                        Hint("Drive the preview above with a slider instead of tilting the phone.")
+                    }
+                    Switch(checked = simulate, onCheckedChange = onSimulateChange, enabled = hasTiltSensor)
                 }
-                TextButton(onClick = { HingeProfile.reset() }) {
-                    Text("Forget learned angles")
+                if (simulate || !hasTiltSensor) {
+                    LabeledSlider(
+                        label = "Simulated tilt (left / right)",
+                        hint = null,
+                        valueText = "${simulatedTilt.roundToInt()}°",
+                        value = simulatedTilt,
+                        onValueChange = onSimulatedTiltChange,
+                        range = -45f..45f,
+                    )
+                }
+                Row {
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(phoneTilt.report() + "\n" + hinge.report())) }) {
+                        Text("Copy sensor report")
+                    }
+                }
+            } else {
+                if (hasHingeSensor && hinge.stopsOnly) {
+                    Hint(
+                        "This sensor only reports 0°, 90° and 180° (Samsung locks the continuous one to system apps), so the " +
+                            "fold plays as a short animation at each stop instead of tracking your hand" +
+                            (if (hinge.posture != null) ", helped by the system's fold posture (opening is noticed before the first 90°)" else "") +
+                            ". Shizuku mode above reads the real angle.",
+                        warn = true,
+                    )
+                }
+                Hint("Hinge ${if (hingeAngle.isNaN()) "—" else "${hingeAngle.roundToInt()}°"}  ·  pane tilt %.1f°".format(paneTilt))
+                Hint("Learned: ${HingeProfile.summary()}.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Simulate the hinge", style = MaterialTheme.typography.titleSmall)
+                        Hint("Drive the preview above with a slider instead of the real hinge.")
+                    }
+                    Switch(checked = simulate, onCheckedChange = onSimulateChange, enabled = hasHingeSensor)
+                }
+                if (simulate) {
+                    LabeledSlider(
+                        label = "Hinge angle",
+                        hint = null,
+                        valueText = "${simulatedAngle.roundToInt()}°",
+                        value = simulatedAngle,
+                        onValueChange = onSimulatedAngleChange,
+                        range = 60f..180f,
+                    )
+                }
+                Row {
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(hinge.report() + "\n" + phoneTilt.report())) }) {
+                        Text("Copy sensor report")
+                    }
+                    TextButton(onClick = { HingeProfile.reset() }) {
+                        Text("Forget learned angles")
+                    }
                 }
             }
         }

@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.duoopen.fold.ScreenTilt
 import kotlinx.coroutines.delay
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -48,18 +49,22 @@ private val GlassEdge = Color.White.copy(alpha = 0.22f)
 private val Dim = Color.White.copy(alpha = 0.72f)
 
 /**
- * The surface under the fold in the app: wallpaper image plus a lock-screen
- * style clock, a live hinge readout and a few crisp shapes so the frost and
- * perspective read clearly.
+ * The surface under the effect in the app: wallpaper image plus a lock-screen
+ * style clock, a live hinge or phone-tilt readout and a few crisp shapes so the
+ * frost and perspective read clearly.
  */
 @Composable
 fun HomePreview(
     image: ImageBitmap?,
+    useTilt: Boolean,
     hingeAngle: Float,
     paneTilt: Float,
+    phoneTiltAngle: Float,
+    screenTilt: ScreenTilt,
     simulated: Boolean,
     wallpaperActive: Boolean,
     onSetWallpaper: () -> Unit,
+    onRecenter: () -> Unit,
     onTune: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -97,20 +102,30 @@ fun HomePreview(
 
             Spacer(Modifier.weight(1f))
 
-            HingeReadout(hingeAngle, paneTilt, simulated)
+            if (useTilt) {
+                TiltReadout(phoneTiltAngle, screenTilt, simulated)
+            } else {
+                HingeReadout(hingeAngle, paneTilt, simulated)
+            }
 
             Spacer(Modifier.height(28.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatTile("Hinge", if (hingeAngle.isNaN()) "—" else "${hingeAngle.roundToInt()}°")
-                StatTile("Pane tilt", "%.1f°".format(paneTilt))
-                StatTile("State", if (paneTilt < 0.05f) "Flat" else "Folding")
+                if (useTilt) {
+                    StatTile("Phone tilt", "${phoneTiltAngle.roundToInt()}°")
+                    StatTile("Glass tilt", "%.1f°".format(screenTilt.tiltDegrees))
+                    StatTile("State", if (screenTilt.tiltDegrees < 0.05f) "Flat" else "Tilted")
+                } else {
+                    StatTile("Hinge", if (hingeAngle.isNaN()) "—" else "${hingeAngle.roundToInt()}°")
+                    StatTile("Pane tilt", "%.1f°".format(paneTilt))
+                    StatTile("State", if (paneTilt < 0.05f) "Flat" else "Folding")
+                }
             }
 
             Spacer(Modifier.weight(1f))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
@@ -120,7 +135,18 @@ fun HomePreview(
                         contentColor = Color(0xFF14121F),
                     ),
                 ) {
-                    Text(if (wallpaperActive) "Wallpaper active ✓" else "Set live wallpaper")
+                    Text(if (wallpaperActive) "Wallpaper ✓" else "Set wallpaper")
+                }
+                if (useTilt && !simulated) {
+                    FilledTonalButton(
+                        onClick = onRecenter,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Glass,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text("Recenter")
+                    }
                 }
                 FilledTonalButton(
                     onClick = onTune,
@@ -157,6 +183,44 @@ private fun Clock() {
         fontWeight = FontWeight.Light,
         letterSpacing = (-2).sp,
     )
+}
+
+@Composable
+private fun TiltReadout(phoneTiltAngle: Float, screenTilt: ScreenTilt, simulated: Boolean) {
+    val hint = when {
+        simulated -> "Simulated tilt — tune ▸ drag the slider"
+        screenTilt.tiltDegrees < 0.05f -> "Tilt your phone left or right"
+        screenTilt.dirX >= 0f -> "Tilting right"
+        else -> "Tilting left"
+    }
+    Box(
+        Modifier
+            .widthIn(max = 420.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(28.dp))
+            .background(Glass)
+            .border(1.dp, GlassEdge, RoundedCornerShape(28.dp))
+            .padding(vertical = 22.dp, horizontal = 20.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                "DUO OPEN",
+                color = Dim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 3.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "${phoneTiltAngle.roundToInt()}°",
+                color = Color.White,
+                fontSize = 64.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(hint, color = Dim, fontSize = 14.sp, textAlign = TextAlign.Center)
+        }
+    }
 }
 
 @Composable

@@ -5,12 +5,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateOffsetAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -28,6 +30,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -39,6 +42,9 @@ import com.duoopen.DualScreen
 import com.duoopen.fold.DuoShader
 import com.duoopen.fold.FoldLine
 import com.duoopen.fold.HingeAngleSource
+import com.duoopen.fold.PhoneTiltSource
+import com.duoopen.fold.ScreenTilt
+import com.duoopen.fold.TiltSample
 import com.duoopen.fold.isInnerPanel
 import com.duoopen.overlay.OverlayFeature
 import com.duoopen.overlay.OverlayState
@@ -49,6 +55,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.hypot
 
 @Composable
 fun DuoApp(foldLineFlow: StateFlow<FoldLine?>, dualScreen: DualScreen? = null) {
@@ -59,24 +67,65 @@ fun DuoApp(foldLineFlow: StateFlow<FoldLine?>, dualScreen: DualScreen? = null) {
 
     var hingeAngle by remember { mutableFloatStateOf(Float.NaN) }
     val hinge = remember { HingeAngleSource(context.applicationContext) { hingeAngle = it } }
-    DisposableEffect(hinge) {
-        hinge.start()
+    var tiltSample by remember { mutableStateOf(TiltSample()) }
+    val phoneTilt = remember {
+        PhoneTiltSource(
+            context = context.applicationContext,
+            displayRotation = { runCatching { context.display?.rotation }.getOrNull() ?: Surface.ROTATION_0 },
+            onTilt = { tiltSample = it },
+        )
+    }
+
+    val hasHingeSensor = hinge.sensor != null
+    val hasTiltSensor = phoneTilt.hasSensor
+    val useTilt = config.useTilt(hasHingeSensor)
+
+    // Only default to simulation when neither hinge nor motion sensors exist.
+    var simulate by rememberSaveable { mutableStateOf(!hasHingeSensor && !hasTiltSensor) }
+    var simulatedAngle by rememberSaveable { mutableFloatStateOf(120f) }
+    var simulatedTilt by rememberSaveable { mutableFloatStateOf(20f) }
+
+    LaunchedEffect(config.tiltAutoRecenter) {
+        phoneTilt.autoRecenter = config.tiltAutoRecenter
+    }
+
+    DisposableEffect(hinge, useTilt) {
+        if (!useTilt && hasHingeSensor) hinge.start() else hinge.stop()
         onDispose { hinge.stop() }
     }
 
-    // Without a hinge sensor (emulator, non-foldable) the slider is the only input.
-    var simulate by rememberSaveable { mutableStateOf(hinge.sensor == null) }
-    var simulatedAngle by rememberSaveable { mutableFloatStateOf(120f) }
-    val angle = if (simulate || hinge.sensor == null) simulatedAngle else hingeAngle
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleResumeEffect(phoneTilt, useTilt, simulate) {
+        resumeTick++
+        if (useTilt && !simulate && hasTiltSensor) phoneTilt.start()
+        onPauseOrDispose { phoneTilt.stop() }
+    }
+
     // Re-read the panel on every configuration change (the fold swaps panels).
     LocalConfiguration.current
-    val onCover = !simulate && hinge.sensor != null && !context.display.isInnerPanel()
-    val targetTilt = if (angle.isNaN() || onCover) 0f else DuoShader.tiltForHinge(angle, config)
+    val angle = if (simulate || !hasHingeSensor) simulatedAngle else hingeAngle
+    val onCover = !useTilt && !simulate && hasHingeSensor && !context.display.isInnerPanel()
+    val targetHingeTilt = if (useTilt || angle.isNaN() || onCover) 0f else DuoShader.tiltForHinge(angle, config)
     val paneTilt by animateFloatAsState(
-        targetValue = targetTilt,
+        targetValue = targetHingeTilt,
         animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 900f),
         label = "paneTilt",
     )
+
+    val rawPhoneTiltDeg = if (simulate || !hasTiltSensor) abs(simulatedTilt) else tiltSample.angleDeg
+    val rawDirX = if (simulate || !hasTiltSensor) (if (simulatedTilt >= 0f) 1f else -1f) else tiltSample.dirX
+    val rawDirY = if (simulate || !hasTiltSensor) 0f else tiltSample.dirY
+    val targetPhoneTilt = if (useTilt) DuoShader.tiltForPhoneTilt(rawPhoneTiltDeg, config) else 0f
+    val animTiltVec by animateOffsetAsState(
+        targetValue = Offset(targetPhoneTilt * rawDirX, targetPhoneTilt * rawDirY),
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 900f),
+        label = "phoneTiltVec",
+    )
+    val screenTilt = remember(animTiltVec, rawDirX, rawDirY) {
+        val mag = hypot(animTiltVec.x, animTiltVec.y)
+        if (mag >= 0.02f) ScreenTilt(mag, animTiltVec.x / mag, animTiltVec.y / mag)
+        else ScreenTilt(mag, rawDirX, rawDirY)
+    }
 
     val shader = remember { DuoShader.create(context) }
     val pxPerMm = remember(context) { DuoShader.pxPerMm(context) }
@@ -86,11 +135,6 @@ fun DuoApp(foldLineFlow: StateFlow<FoldLine?>, dualScreen: DualScreen? = null) {
         }
     }
 
-    var resumeTick by remember { mutableIntStateOf(0) }
-    LifecycleResumeEffect(Unit) {
-        resumeTick++
-        onPauseOrDispose { }
-    }
     val wallpaperActive = remember(resumeTick) { isWallpaperActive(context) }
     val overlayEnabled = remember(resumeTick) { OverlayFeature.isEnabled(context) }
     val liveBlurSupported = remember(resumeTick) { OverlayFeature.liveBlurSupported(context) }
@@ -112,20 +156,29 @@ fun DuoApp(foldLineFlow: StateFlow<FoldLine?>, dualScreen: DualScreen? = null) {
         }
     }
     val setWallpaper = { openWallpaperPicker(context) }
+    val recenter = {
+        phoneTilt.recenter()
+        OverlayFeature.recenterTilt()
+    }
 
     var showSheet by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HomePreview(
             image = image,
+            useTilt = useTilt,
             hingeAngle = angle,
             paneTilt = paneTilt,
-            simulated = simulate,
+            phoneTiltAngle = rawPhoneTiltDeg,
+            screenTilt = screenTilt,
+            simulated = simulate || (useTilt && !hasTiltSensor) || (!useTilt && !hasHingeSensor),
             wallpaperActive = wallpaperActive,
             onSetWallpaper = setWallpaper,
+            onRecenter = recenter,
             onTune = { showSheet = true },
             modifier = if (shader != null && !overlayRunning) {
-                Modifier.foldEffect(shader, { paneTilt }, config, pxPerMm, foldLine)
+                if (useTilt) Modifier.tiltEffect(shader, { screenTilt }, config, pxPerMm)
+                else Modifier.foldEffect(shader, { paneTilt }, config, pxPerMm, foldLine)
             } else {
                 Modifier
             },
@@ -135,12 +188,19 @@ fun DuoApp(foldLineFlow: StateFlow<FoldLine?>, dualScreen: DualScreen? = null) {
             ControlSheet(
                 config = config,
                 hinge = hinge,
+                phoneTilt = phoneTilt,
+                useTilt = useTilt,
                 hingeAngle = angle,
                 paneTilt = paneTilt,
+                phoneTiltAngle = rawPhoneTiltDeg,
+                screenTilt = screenTilt,
                 simulate = simulate,
                 onSimulateChange = { simulate = it },
                 simulatedAngle = simulatedAngle,
                 onSimulatedAngleChange = { simulatedAngle = it },
+                simulatedTilt = simulatedTilt,
+                onSimulatedTiltChange = { simulatedTilt = it },
+                onRecenter = recenter,
                 onPickImage = {
                     pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
@@ -169,7 +229,7 @@ fun DuoApp(foldLineFlow: StateFlow<FoldLine?>, dualScreen: DualScreen? = null) {
                     scope.launch {
                         kotlinx.coroutines.delay(450)
                         if (!OverlayFeature.playDemo()) {
-                            Toast.makeText(context, "Turn on the full-screen fold first", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Turn on the whole-screen effect first", Toast.LENGTH_SHORT).show()
                         }
                     }
                 },

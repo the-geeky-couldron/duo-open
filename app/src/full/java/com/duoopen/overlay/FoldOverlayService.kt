@@ -10,12 +10,16 @@ import android.content.IntentFilter
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
+import android.view.Surface
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import com.duoopen.fold.HingeAngleSource
+import com.duoopen.fold.PhoneTiltSource
+import com.duoopen.fold.TiltSample
 import com.duoopen.fold.isLivePanel
 import com.duoopen.settings.DuoSettings
 import com.duoopen.shell.ShizukuBridge
@@ -26,30 +30,32 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 
 /**
- * System-wide fold effect. Accessibility services may screenshot any display
- * and draw above every other window, which is what lets the fold cover the
+ * System-wide frosted-glass effect. Accessibility services may screenshot any
+ * display and draw above every other window, which lets the effect cover the
  * launcher, lock screen and apps — not just the wallpaper.
  *
- * Runs one [PanelEngine] per lit built-in display and keeps that set in step
- * with the DisplayManager: a panel that lights up mid-fold gets an engine
- * (which captures it as the second half of the fold), one that switches off
- * loses its engine. Phones that only ever light one panel (OnePlus Open)
- * therefore run a single engine whose display flips mode at the swap; phones
- * that keep both panels on run the cover and inner engines together, so the
- * handover has no gap.
+ * Works in two input modes:
+ * - **Hinge mode** (foldables): runs one [PanelEngine] per lit built-in panel
+ *   tracking the hinge angle (and display swaps on one-panel-at-a-time phones).
+ * - **Phone tilt mode** (any phone — slab or foldable): tracks relative 2D
+ *   phone tilt while the screen is on and stops the motion sensor the instant
+ *   the screen switches off.
  */
 class FoldOverlayService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val scope = MainScope()
     private lateinit var hinge: HingeAngleSource
+    private lateinit var phoneTilt: PhoneTiltSource
     private lateinit var displayManager: DisplayManager
+    private lateinit var powerManager: PowerManager
     private val engines = LinkedHashMap<Int, PanelEngine>()
     private val snapshots = SnapshotCache(maxAgeMs = SNAPSHOT_MAX_AGE_MS)
     private var angleFeed: SamsungAngleFeed? = null
     private var deviceState: DeviceStateFeed? = null
     /** The first display sync has run; later additions are panels that lit up. */
     private var initialSyncDone = false
+    private var screenInteractive = true
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = syncDisplays()
@@ -63,6 +69,25 @@ class FoldOverlayService : AccessibilityService() {
     }
     private var receiverRegistered = false
 
+    /** Gates the continuous motion sensor to screen-on time so idle/sleep draws zero battery. */
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive = false
+                    syncInputMode()
+                    for (e in engines.values.toList()) e.onScreenOff()
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    screenInteractive = true
+                    syncInputMode()
+                    if (useTiltMode()) phoneTilt.recenter()
+                }
+            }
+        }
+    }
+    private var screenReceiverRegistered = false
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -70,10 +95,25 @@ class FoldOverlayService : AccessibilityService() {
             registerReceiver(demoReceiver, IntentFilter(ACTION_DEMO), RECEIVER_EXPORTED)
             receiverRegistered = true
         }
+        if (!screenReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            registerReceiver(screenReceiver, filter, RECEIVER_NOT_EXPORTED)
+            screenReceiverRegistered = true
+        }
         displayManager = getSystemService(DisplayManager::class.java)
+        powerManager = getSystemService(PowerManager::class.java)
+        screenInteractive = runCatching { powerManager.isInteractive }.getOrDefault(true)
         displayManager.registerDisplayListener(displayListener, handler)
         hinge = HingeAngleSource(this) { onHinge(it) }
-        hinge.start()
+        phoneTilt = PhoneTiltSource(
+            context = this,
+            displayRotation = { displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0 },
+            onTilt = ::onPhoneTilt,
+        )
         // The system's own fold posture: earliest news of a fold on a Z Fold,
         // and the one reliable "shut" everywhere. Best effort (hidden API).
         deviceState = DeviceStateFeed(this, mainExecutor) { posture ->
@@ -86,9 +126,15 @@ class FoldOverlayService : AccessibilityService() {
         ShizukuBridge.init(this)
         angleFeed = SamsungAngleFeed(this, handler, hinge)
         scope.launch { ShizukuBridge.state.collect { syncAngleFeed() } }
-        scope.launch { DuoSettings.config.collect { syncAngleFeed() } }
+        scope.launch {
+            DuoSettings.config.collect {
+                syncInputMode()
+                syncAngleFeed()
+            }
+        }
+        syncInputMode()
         syncDisplays()
-        Log.i(TAG, "connected; hinge=${hinge.sensor?.name} posture=${deviceState?.active} live displays=${engines.keys}")
+        Log.i(TAG, "connected; tiltMode=${useTiltMode()} hinge=${hinge.sensor?.name} tiltSensor=${phoneTilt.sensor?.name} posture=${deviceState?.active} live displays=${engines.keys}")
     }
 
     override fun onDestroy() {
@@ -96,7 +142,9 @@ class FoldOverlayService : AccessibilityService() {
         angleFeed?.stop()
         deviceState?.stop()
         if (receiverRegistered) unregisterReceiver(demoReceiver)
+        if (screenReceiverRegistered) unregisterReceiver(screenReceiver)
         hinge.stop()
+        phoneTilt.stop()
         displayManager.unregisterDisplayListener(displayListener)
         for (e in engines.values) e.destroy()
         engines.clear()
@@ -108,9 +156,35 @@ class FoldOverlayService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
     override fun onInterrupt() = Unit
 
+    private fun useTiltMode(): Boolean = DuoSettings.config.value.useTilt(hinge.sensor != null)
+
+    private fun syncInputMode() {
+        val tiltMode = useTiltMode()
+        phoneTilt.autoRecenter = DuoSettings.config.value.tiltAutoRecenter
+        if (tiltMode) {
+            hinge.stop()
+            if (screenInteractive) phoneTilt.start() else phoneTilt.stop()
+        } else {
+            phoneTilt.stop()
+            hinge.start()
+        }
+        for (e in engines.values.toList()) e.setTiltMode(tiltMode)
+    }
+
     private fun onHinge(angle: Float) {
+        if (useTiltMode()) return
         syncDisplays()
         for (e in engines.values.toList()) e.onHinge(angle)
+    }
+
+    private fun onPhoneTilt(sample: TiltSample) {
+        if (!useTiltMode()) return
+        for (e in engines.values.toList()) e.onPhoneTilt(sample)
+    }
+
+    /** Resets the neutral holding pose for phone-tilt mode. */
+    fun recenterTilt() {
+        if (::phoneTilt.isInitialized) phoneTilt.recenter()
     }
 
     /** Starts engines for panels that lit up, stops those that went dark, then lets each re-evaluate. */
@@ -126,6 +200,7 @@ class FoldOverlayService : AccessibilityService() {
         for (id in gone) {
             engines.remove(id)?.destroy()
         }
+        val tiltMode = useTiltMode()
         for ((id, display) in live) {
             if (id !in engines) {
                 engines[id] = PanelEngine(
@@ -138,6 +213,8 @@ class FoldOverlayService : AccessibilityService() {
                     onShowingChanged = ::updateRunning,
                     cache = snapshots,
                     justLit = initialSyncDone,
+                    initialTiltMode = tiltMode,
+                    onTiltStalled = { phoneTilt.recenter() },
                 )
             }
         }
@@ -150,7 +227,7 @@ class FoldOverlayService : AccessibilityService() {
     /** Samsung continuous angle via Shizuku (sensor HAL log, plus the fold wallpaper when it's set). */
     private fun syncAngleFeed() {
         val feed = angleFeed ?: return
-        val want = DuoSettings.config.value.shizukuAngle && ShizukuBridge.ready
+        val want = !useTiltMode() && DuoSettings.config.value.shizukuAngle && ShizukuBridge.ready
         if (want && !feed.active) feed.start() else if (!want && feed.active) feed.stop()
     }
 

@@ -8,6 +8,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
+ * What drives the frosted-glass effect.
+ *
+ * - [AUTO]: hinge angle on foldables that have a hinge sensor, phone tilt on
+ *   non-foldables.
+ * - [TILT]: always react to tilting the phone (works on any phone, including
+ *   foldables when you want tilt instead of hinge).
+ * - [HINGE]: always react to the foldable's hinge sensor.
+ */
+enum class InputMode(val key: String) {
+    AUTO("auto"),
+    TILT("tilt"),
+    HINGE("hinge");
+
+    companion object {
+        fun fromKey(key: String?): InputMode = entries.firstOrNull { it.key == key } ?: AUTO
+    }
+}
+
+/**
  * Tuning shared by the in-app preview, the live wallpaper and the overlay.
  *
  * @param intensity Multiplier on the pane tilt. 1 = physically faithful;
@@ -16,6 +35,11 @@ import kotlinx.coroutines.flow.asStateFlow
  * @param darkening Fraction of light lost per px of blur radius, authored at the
  *   original's 6 units/mm reference density (normalized per display at draw time).
  * @param eyeDistanceMm Viewer distance from the flat screen plane (perspective).
+ * @param inputMode What drives the effect: auto, phone tilt, or foldable hinge.
+ * @param tiltSensitivityDeg Phone tilt angle (degrees) at which full frost is
+ *   reached in phone-tilt mode.
+ * @param tiltAutoRecenter When on, holding the phone still at a new angle
+ *   smoothly adapts the neutral pose so the screen clears again.
  * @param foldSplitsLong Whether the fold line splits the display's longer side.
  *   Learned from Jetpack WindowManager while the app is open, so the wallpaper
  *   (which can't query fold features) puts the hinge in the right place.
@@ -41,6 +65,9 @@ data class DuoConfig(
     val blurSpread: Float = 0.12f,
     val darkening: Float = 0.015f,
     val eyeDistanceMm: Float = 450f,
+    val inputMode: InputMode = InputMode.AUTO,
+    val tiltSensitivityDeg: Float = 35f,
+    val tiltAutoRecenter: Boolean = true,
     val foldSplitsLong: Boolean = false,
     val movingSide: Int = -1,
     val coverFrostFromRight: Boolean = true,
@@ -49,7 +76,14 @@ data class DuoConfig(
     val shizukuCapture: Boolean = true,
     val shizukuAngle: Boolean = true,
     val imageVersion: Long = 0L,
-)
+) {
+    /** True when the effect should be driven by tilting the phone rather than a hinge sensor. */
+    fun useTilt(hasHingeSensor: Boolean): Boolean = when (inputMode) {
+        InputMode.TILT -> true
+        InputMode.HINGE -> !hasHingeSensor
+        InputMode.AUTO -> !hasHingeSensor
+    }
+}
 
 object DuoSettings {
     private const val PREFS = "duo_open"
@@ -66,6 +100,9 @@ object DuoSettings {
             blurSpread = prefs.getFloat("blurSpread", d.blurSpread),
             darkening = prefs.getFloat("darkening", d.darkening),
             eyeDistanceMm = prefs.getFloat("eyeDistanceMm", d.eyeDistanceMm),
+            inputMode = InputMode.fromKey(prefs.getString("inputMode", d.inputMode.key)),
+            tiltSensitivityDeg = prefs.getFloat("tiltSensitivityDeg", d.tiltSensitivityDeg).coerceIn(15f, 60f),
+            tiltAutoRecenter = prefs.getBoolean("tiltAutoRecenter", d.tiltAutoRecenter),
             foldSplitsLong = prefs.getBoolean("foldSplitsLong", d.foldSplitsLong),
             movingSide = prefs.getInt("movingSide", d.movingSide),
             coverFrostFromRight = prefs.getBoolean("coverFrostFromRight", d.coverFrostFromRight),
@@ -86,6 +123,9 @@ object DuoSettings {
             putFloat("blurSpread", next.blurSpread)
             putFloat("darkening", next.darkening)
             putFloat("eyeDistanceMm", next.eyeDistanceMm)
+            putString("inputMode", next.inputMode.key)
+            putFloat("tiltSensitivityDeg", next.tiltSensitivityDeg)
+            putBoolean("tiltAutoRecenter", next.tiltAutoRecenter)
             putBoolean("foldSplitsLong", next.foldSplitsLong)
             putInt("movingSide", next.movingSide)
             putBoolean("coverFrostFromRight", next.coverFrostFromRight)
@@ -97,9 +137,12 @@ object DuoSettings {
         }
     }
 
-    /** Restores the look defaults, keeping fold geometry, engine choice and the image. */
+    /** Restores the look defaults, keeping input mode, fold geometry, engine choice and the image. */
     fun resetTuning() = update {
         DuoConfig(
+            inputMode = it.inputMode,
+            tiltSensitivityDeg = it.tiltSensitivityDeg,
+            tiltAutoRecenter = it.tiltAutoRecenter,
             foldSplitsLong = it.foldSplitsLong,
             movingSide = it.movingSide,
             coverFrostFromRight = it.coverFrostFromRight,

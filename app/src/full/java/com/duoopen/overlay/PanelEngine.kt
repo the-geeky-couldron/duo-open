@@ -9,7 +9,10 @@ import android.view.Display
 import android.view.WindowManager
 import com.duoopen.fold.DuoShader
 import com.duoopen.fold.HingeAngleSource
+import com.duoopen.fold.ScreenTilt
 import com.duoopen.fold.TiltFollower
+import com.duoopen.fold.TiltSample
+import com.duoopen.fold.VectorTiltFollower
 import com.duoopen.fold.isInnerPanel
 import com.duoopen.settings.DuoSettings
 import com.duoopen.shell.ShizukuBridge
@@ -58,6 +61,10 @@ class PanelEngine(
     private val cache: SnapshotCache,
     /** This display switched on while the service was already running (not a startup sync). */
     private val justLit: Boolean = false,
+    /** When true, driven by 2D phone tilt instead of foldable hinge angle. */
+    initialTiltMode: Boolean = false,
+    /** Called when a tilted overlay fades out on stall so the motion baseline recenters. */
+    private val onTiltStalled: () -> Unit = {},
 ) {
     private enum class Phase { IDLE, CAPTURING, SHOWING }
 
@@ -71,6 +78,11 @@ class PanelEngine(
     private var phase = Phase.IDLE
     private var surface: FoldSurface? = null
     private var follower: TiltFollower? = null
+    private var vectorFollower: VectorTiltFollower? = null
+    private var tiltMode = initialTiltMode
+    private var lastTiltSample = TiltSample()
+    private var lastTiltMoveMs = 0L
+    private var staticSnapshot = false
 
     /** Which panel this display is driving; the effect restarts whenever it flips mid-fold. */
     var innerPanel = display.isInnerPanel()
@@ -130,6 +142,29 @@ class PanelEngine(
         if (timedResolve && !demoRunning) stall()
     }
 
+    /** Phone-tilt mode: if the phone is held still at a tilted angle, fade out so the live screen isn't hidden. */
+    private val tiltSettleCheck = object : Runnable {
+        override fun run() {
+            if (!tiltMode || phase != Phase.SHOWING || demoRunning) return
+            val o = surface ?: return
+            if (o.tilt < DuoShader.FLAT_EPSILON) return
+            val autoRecenter = DuoSettings.config.value.tiltAutoRecenter
+            val timeoutMs = when {
+                autoRecenter -> TILT_SETTLE_TIMEOUT_MS
+                staticSnapshot -> TILT_SNAPSHOT_STALL_MS
+                else -> Long.MAX_VALUE
+            }
+            if (timeoutMs != Long.MAX_VALUE && SystemClock.uptimeMillis() - lastTiltMoveMs >= timeoutMs) {
+                Log.i(TAG, "display $displayId: phone tilt settled at ${"%.0f".format(lastTiltSample.angleDeg)}°; fading out")
+                restArmed = true
+                dismiss(fadeMs = FADE_OUT_STALLED_MS)
+                if (autoRecenter) onTiltStalled()
+            } else {
+                handler.postDelayed(this, 100)
+            }
+        }
+    }
+
     /**
      * The hinge paused mid-fold (tent / flex): drop the overlay so the live
      * screen shows, but remember where, so the fold resumes — with a fresh
@@ -143,18 +178,76 @@ class PanelEngine(
     }
 
     init {
-        // A panel that lights up mid-fold is the second half of a fold in
-        // progress; one that is already at rest just waits to leave it.
-        val tilt = currentTilt()
-        panelSwitched = tilt >= DuoShader.FLAT_EPSILON
-        restArmed = !panelSwitched
-        if (panelSwitched && innerPanel && hinge.canFollow) {
-            // A separate inner display that lit mid-fold (phones that keep both
-            // panels on): this is where the cover hands over.
-            innerFullAt = hinge.lastAngle
-            if (justLit) hinge.learnSwap(hinge.lastAngle)
+        if (tiltMode) {
+            panelSwitched = false
+            restArmed = true
+        } else {
+            // A panel that lights up mid-fold is the second half of a fold in
+            // progress; one that is already at rest just waits to leave it.
+            val tilt = currentTilt()
+            panelSwitched = tilt >= DuoShader.FLAT_EPSILON
+            restArmed = !panelSwitched
+            if (panelSwitched && innerPanel && hinge.canFollow) {
+                // A separate inner display that lit mid-fold (phones that keep both
+                // panels on): this is where the cover hands over.
+                innerFullAt = hinge.lastAngle
+                if (justLit) hinge.learnSwap(hinge.lastAngle)
+            }
         }
-        Log.i(TAG, "engine display=$displayId inner=$innerPanel midFold=$panelSwitched justLit=$justLit")
+        Log.i(TAG, "engine display=$displayId inner=$innerPanel tiltMode=$tiltMode midFold=$panelSwitched justLit=$justLit")
+    }
+
+    fun setTiltMode(enabled: Boolean) {
+        if (tiltMode == enabled) return
+        tiltMode = enabled
+        captureGen++
+        demoRunning = false
+        removeOverlay()
+        restArmed = true
+        panelSwitched = false
+        stalled = false
+        Log.i(TAG, "display $displayId: tiltMode=$enabled")
+    }
+
+    fun onScreenOff() {
+        if (!tiltMode) return
+        captureGen++
+        demoRunning = false
+        removeOverlay()
+        restArmed = true
+        stalled = false
+    }
+
+    fun onPhoneTilt(sample: TiltSample) {
+        if (!tiltMode || demoRunning) return
+        lastTiltSample = sample
+        val config = DuoSettings.config.value
+        val targetTilt = DuoShader.tiltForPhoneTilt(sample.angleDeg, config)
+        if (sample.speedDps >= TILT_MOTION_SPEED_DPS) {
+            lastTiltMoveMs = SystemClock.uptimeMillis()
+        }
+        if (targetTilt < DuoShader.FLAT_EPSILON) {
+            restArmed = true
+            stalled = false
+            if (phase == Phase.SHOWING) {
+                dismiss(fadeMs = FADE_OUT_FLAT_MS)
+            }
+            return
+        }
+        when (phase) {
+            Phase.IDLE -> {
+                if (restArmed && targetTilt >= REST_LEAVE_TILT) {
+                    restArmed = false
+                    lastTiltMoveMs = SystemClock.uptimeMillis()
+                    Log.i(TAG, "display $displayId: phone tilted ${"%.0f".format(sample.angleDeg)}° -> starting effect")
+                    startEffect(afterSwap = false)
+                }
+            }
+            Phase.SHOWING -> {
+                vectorFollower?.setTarget(targetTilt, sample.dirX, sample.dirY)
+            }
+            Phase.CAPTURING -> Unit
+        }
     }
 
     /** Whether this cover panel is lit alongside an inner panel (no swap will hand over). */
@@ -182,6 +275,7 @@ class PanelEngine(
     }
 
     fun onHinge(angle: Float) {
+        if (tiltMode) return
         lastHingeMoveMs = SystemClock.uptimeMillis()
         evaluate()
         val tilt = tiltFor(angle)
@@ -232,7 +326,7 @@ class PanelEngine(
      * leaving rest and again on each swap.
      */
     fun evaluate() {
-        if (demoRunning) return
+        if (demoRunning || tiltMode) return
         val inner = display.isInnerPanel()
         if (inner != innerPanel) {
             innerPanel = inner
@@ -459,6 +553,24 @@ class PanelEngine(
         if (phase != Phase.CAPTURING) {
             return
         }
+        if (tiltMode) {
+            val initial = if (startTilt != null) {
+                ScreenTilt(startTilt, 1f, 0f)
+            } else {
+                val target = DuoShader.tiltForPhoneTilt(lastTiltSample.angleDeg, DuoSettings.config.value)
+                ScreenTilt(target, lastTiltSample.dirX, lastTiltSample.dirY)
+            }
+            if (initial.tiltDegrees < DuoShader.FLAT_EPSILON) {
+                Log.i(TAG, "display $displayId: phone back to flat by capture time (${SystemClock.uptimeMillis() - t0}ms); skipping")
+                phase = Phase.IDLE
+                restArmed = true
+                return
+            }
+            val how = if (bitmap != null) "${bitmap.width}x${bitmap.height} snapshot (capture ${SystemClock.uptimeMillis() - t0}ms)" else "live blur"
+            Log.i(TAG, "display $displayId: showing 2D tilt $how at tilt=${initial.tiltDegrees}${if (bitmap != null && shellCapture()) " [shizuku]" else ""}")
+            showTilt(bitmap, initial)
+            return
+        }
         val angle = hinge.lastAngle
         val live = startTilt == null
         val coarse = live && hinge.isCoarse
@@ -511,6 +623,43 @@ class PanelEngine(
         } finally {
             sw.recycle()
         }
+    }
+
+    private fun showTilt(bitmap: Bitmap?, initial: ScreenTilt) {
+        val config = DuoSettings.config.value
+        val foldLine = { w: Float, h: Float, c: com.duoopen.settings.DuoConfig -> DuoShader.coverFold(w, h, c) }
+        val created: FoldSurface? = if (bitmap != null) {
+            SnapshotSurface(service, windowManager, bitmap, config, foldLine).takeIf { it.attached }
+        } else {
+            LiveBlurSurface(
+                service,
+                windowManager,
+                config,
+                DuoShader.pxPerMm(service.createDisplayContext(display)),
+                foldLine,
+                tilt2D = true,
+            ).takeIf { it.attached }
+        }
+        if (created == null) {
+            Log.e(TAG, "display $displayId: could not attach 2D tilt overlay")
+            phase = Phase.IDLE
+            return
+        }
+        created.setScreenTilt(initial)
+        surface = created
+        val liveShell = bitmap != null && shellCapture()
+        staticSnapshot = bitmap != null && !liveShell
+        if (liveShell) startLiveLoop()
+        phase = Phase.SHOWING
+        onShowingChanged()
+        val vf = VectorTiltFollower { st ->
+            created.setScreenTilt(st)
+            if (st.tiltDegrees < DuoShader.FLAT_EPSILON && !demoRunning) dismiss(fadeMs = FADE_OUT_FLAT_MS)
+        }.also { it.snap(initial) }
+        vectorFollower = vf
+        lastTiltMoveMs = SystemClock.uptimeMillis()
+        handler.removeCallbacks(tiltSettleCheck)
+        handler.postDelayed(tiltSettleCheck, 200)
     }
 
     /**
@@ -617,11 +766,15 @@ class PanelEngine(
         liveLoop = false
         handler.removeCallbacks(settleCheck)
         handler.removeCallbacks(peakHold)
+        handler.removeCallbacks(tiltSettleCheck)
         follower?.cancel()
         follower = null
+        vectorFollower?.cancel()
+        vectorFollower = null
         surface = null
         timedResolve = false
         bridging = false
+        staticSnapshot = false
         phase = Phase.IDLE
         onShowingChanged()
     }
@@ -641,8 +794,27 @@ class PanelEngine(
     fun playDemo(durationMs: Long = 1400) {
         if (phase != Phase.IDLE || demoRunning) return
         demoRunning = true
-        val inner = innerPanel
         val peak = DuoShader.MAX_TILT * DuoSettings.config.value.intensity.coerceAtMost(1f)
+        if (tiltMode) {
+            startEffect(afterSwap = false, startTilt = 0.06f)
+            handler.postDelayed({
+                val vf = vectorFollower
+                if (vf == null) {
+                    demoRunning = false
+                    return@postDelayed
+                }
+                vf.tauS = durationMs / 4500f
+                vf.setTarget(peak, 1f, 0f)
+                handler.postDelayed({ vf.setTarget(peak, -1f, 0f) }, durationMs)
+                handler.postDelayed({ vf.setTarget(0f, -1f, 0f) }, durationMs * 2)
+                handler.postDelayed({
+                    demoRunning = false
+                    dismiss(fadeMs = FADE_OUT_FLAT_MS)
+                }, (durationMs * 2.75).toLong())
+            }, 450)
+            return
+        }
+        val inner = innerPanel
         // Frost at the very start so the overlay is visibly there; on the
         // cover it starts flat and sweeps in first.
         startEffect(afterSwap = false, startTilt = if (inner) peak else 0.06f)
@@ -699,6 +871,12 @@ class PanelEngine(
         const val SKIP_INNER_ABOVE_HINGE = 135f
         const val SKIP_COVER_BELOW_HINGE = 10f
         const val SETTLE_TIMEOUT_MS = 700L
+        /** Phone-tilt mode: hold still this long before fading out and recentering. */
+        const val TILT_SETTLE_TIMEOUT_MS = 1_000L
+        /** Static snapshot fallback when auto-recenter is off: never trap the user behind a frozen screenshot. */
+        const val TILT_SNAPSHOT_STALL_MS = 1_600L
+        /** Angular speed above this counts as active tilting (keeps settle timer reset). */
+        const val TILT_MOTION_SPEED_DPS = 6f
         const val FADE_IN_MS = 140L
         const val FADE_OUT_FLAT_MS = 120L
         const val FADE_OUT_STALLED_MS = 300L

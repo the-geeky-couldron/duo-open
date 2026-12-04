@@ -16,8 +16,11 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import com.duoopen.fold.DuoShader
 import com.duoopen.fold.FoldLine
+import com.duoopen.fold.ScreenTilt
 import com.duoopen.settings.DuoConfig
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -28,6 +31,9 @@ import kotlin.math.sin
  */
 interface FoldSurface {
     var tilt: Float
+    fun setScreenTilt(value: ScreenTilt) {
+        tilt = value.tiltDegrees
+    }
     fun fadeIn(durationMs: Long)
     fun fadeOut(durationMs: Long, onEnd: () -> Unit)
     fun detach()
@@ -81,6 +87,10 @@ class SnapshotSurface(
             view.tilt = value
         }
 
+    override fun setScreenTilt(value: ScreenTilt) {
+        view.setScreenTilt(value)
+    }
+
     /** Swap a stale bridging picture for the fresh capture, keeping the current tilt. */
     fun replaceSnapshot(bitmap: Bitmap) = view.setSnapshot(bitmap)
 
@@ -121,9 +131,15 @@ class LiveBlurSurface(
     private val config: DuoConfig,
     pxPerMm: Float,
     foldLine: (w: Float, h: Float, config: DuoConfig) -> FoldLine,
+    private val tilt2D: Boolean = false,
 ) : FoldSurface {
 
-    private class Strip(val view: StripView, val params: WindowManager.LayoutParams, val dNear: Float, val dFar: Float) {
+    private class Strip(
+        val view: StripView,
+        val params: WindowManager.LayoutParams,
+        var dNear: Float,
+        var dFar: Float,
+    ) {
         var radius = -1
     }
 
@@ -132,50 +148,77 @@ class LiveBlurSurface(
     private var fade: ValueAnimator? = null
     /** 0..1 multiplier used by fade-in/out so a fade reads as the frost easing, not a popping window. */
     private var fadeScale = 1f
+    private var boundsW = 0f
+    private var boundsH = 0f
+    private var stripHorizontal = true
     val attached: Boolean
 
     init {
         val bounds = windowManager.maximumWindowMetrics.bounds
         val w = bounds.width().toFloat()
         val h = bounds.height().toFloat()
-        val fold = foldLine(w, h, config)
-        val moving = fold.movingSide ?: config.movingSide
-        // Work along the split axis: `len` is the screen extent across the hinge.
-        val len = if (fold.splitsX) w else h
-        val regions = ArrayList<Pair<Float, Float>>() // (from, to) along the axis, hinge-relative order irrelevant
-        if (moving <= 0) regions += 0f to fold.position           // left / top pane
-        if (moving >= 0) regions += fold.position to len          // right / bottom pane
-        val perRegion = if (regions.size == 2) STRIPS / 2 else STRIPS
-        var ok = true
-        for ((from, to) in regions) {
-            val span = to - from
-            if (span < 1f) continue
-            val step = span / perRegion
-            for (i in 0 until perRegion) {
-                val a = from + i * step
-                val b = if (i == perRegion - 1) to else from + (i + 1) * step
-                // Distance from the hinge at each edge of the strip.
-                val dA = kotlin.math.abs(a - fold.position)
-                val dB = kotlin.math.abs(b - fold.position)
-                val (near, far) = if (dA <= dB) dA to dB else dB to dA
-                val nearIsStart = dA <= dB
-                val x = if (fold.splitsX) a.toInt() else 0
-                val y = if (fold.splitsX) 0 else a.toInt()
-                val sw = if (fold.splitsX) ceil(b - a).toInt() else w.toInt()
-                val sh = if (fold.splitsX) h.toInt() else ceil(b - a).toInt()
-                val view = StripView(context, horizontal = fold.splitsX, darkAtStart = nearIsStart)
-                val params = overlayParams(sw, sh, PixelFormat.TRANSLUCENT, WindowManager.LayoutParams.FLAG_BLUR_BEHIND).apply {
-                    this.x = x
-                    this.y = y
+        boundsW = w
+        boundsH = h
+        if (tilt2D) {
+            stripHorizontal = true
+            val step = w / STRIPS
+            var ok = true
+            for (i in 0 until STRIPS) {
+                val a = i * step
+                val b = if (i == STRIPS - 1) w else (i + 1) * step
+                val view = StripView(context, horizontal = true, darkAtStart = true)
+                val params = overlayParams(ceil(b - a).toInt(), h.toInt(), PixelFormat.TRANSLUCENT, WindowManager.LayoutParams.FLAG_BLUR_BEHIND).apply {
+                    this.x = a.toInt()
+                    this.y = 0
                     blurBehindRadius = 0
                 }
                 val added = runCatching { windowManager.addView(view, params) }
                     .onFailure { Log.e(TAG, "strip addView failed", it) }.isSuccess
                 if (!added) { ok = false; break }
-                strips += Strip(view, params, near, far)
+                strips += Strip(view, params, a, b)
             }
+            attached = ok && strips.isNotEmpty()
+        } else {
+            val fold = foldLine(w, h, config)
+            stripHorizontal = fold.splitsX
+            val moving = fold.movingSide ?: config.movingSide
+            // Work along the split axis: `len` is the screen extent across the hinge.
+            val len = if (fold.splitsX) w else h
+            val regions = ArrayList<Pair<Float, Float>>() // (from, to) along the axis, hinge-relative order irrelevant
+            if (moving <= 0) regions += 0f to fold.position           // left / top pane
+            if (moving >= 0) regions += fold.position to len          // right / bottom pane
+            val perRegion = if (regions.size == 2) STRIPS / 2 else STRIPS
+            var ok = true
+            for ((from, to) in regions) {
+                val span = to - from
+                if (span < 1f) continue
+                val step = span / perRegion
+                for (i in 0 until perRegion) {
+                    val a = from + i * step
+                    val b = if (i == perRegion - 1) to else from + (i + 1) * step
+                    // Distance from the hinge at each edge of the strip.
+                    val dA = abs(a - fold.position)
+                    val dB = abs(b - fold.position)
+                    val (near, far) = if (dA <= dB) dA to dB else dB to dA
+                    val nearIsStart = dA <= dB
+                    val x = if (fold.splitsX) a.toInt() else 0
+                    val y = if (fold.splitsX) 0 else a.toInt()
+                    val sw = if (fold.splitsX) ceil(b - a).toInt() else w.toInt()
+                    val sh = if (fold.splitsX) h.toInt() else ceil(b - a).toInt()
+                    val view = StripView(context, horizontal = fold.splitsX, darkAtStart = nearIsStart)
+                    val params = overlayParams(sw, sh, PixelFormat.TRANSLUCENT, WindowManager.LayoutParams.FLAG_BLUR_BEHIND).apply {
+                        this.x = x
+                        this.y = y
+                        blurBehindRadius = 0
+                    }
+                    val added = runCatching { windowManager.addView(view, params) }
+                        .onFailure { Log.e(TAG, "strip addView failed", it) }.isSuccess
+                    if (!added) { ok = false; break }
+                    strips += Strip(view, params, near, far)
+                }
+            }
+            attached = ok && strips.isNotEmpty()
         }
-        attached = ok && strips.isNotEmpty()
         if (!attached) detach()
     }
 
@@ -184,6 +227,38 @@ class LiveBlurSurface(
             field = value
             apply()
         }
+
+    override fun setScreenTilt(value: ScreenTilt) {
+        if (!tilt2D || strips.isEmpty()) {
+            tilt = value.tiltDegrees
+            return
+        }
+        val wantHorizontal = abs(value.dirX) >= abs(value.dirY)
+        val axisLen = if (wantHorizontal) boundsW else boundsH
+        val scale = if (axisLen > 1f) min(boundsW, boundsH) / axisLen else 1f
+        val fromStart = if (wantHorizontal) value.dirX >= 0f else value.dirY >= 0f
+        val relayoutAxis = wantHorizontal != stripHorizontal
+        if (relayoutAxis) stripHorizontal = wantHorizontal
+
+        val count = strips.size
+        val step = axisLen / count
+        for (i in 0 until count) {
+            val strip = strips[i]
+            val a = i * step
+            val b = if (i == count - 1) axisLen else (i + 1) * step
+            strip.dNear = (if (fromStart) a else axisLen - b) * scale
+            strip.dFar = (if (fromStart) b else axisLen - a) * scale
+            strip.view.setLayout(horizontal = wantHorizontal, nearAtStart = fromStart)
+            if (relayoutAxis) {
+                strip.params.x = if (wantHorizontal) a.toInt() else 0
+                strip.params.y = if (wantHorizontal) 0 else a.toInt()
+                strip.params.width = if (wantHorizontal) ceil(b - a).toInt() else boundsW.toInt()
+                strip.params.height = if (wantHorizontal) boundsH.toInt() else ceil(b - a).toInt()
+                runCatching { windowManager.updateViewLayout(strip.view, strip.params) }
+            }
+        }
+        tilt = value.tiltDegrees
+    }
 
     private fun apply() {
         val s = sin(Math.toRadians((tilt.coerceIn(0f, DuoShader.MAX_TILT)).toDouble())).toFloat() * fadeScale
@@ -233,10 +308,18 @@ class LiveBlurSurface(
     }
 
     /** Translucent black gradient along the strip: darker the farther from the crease. */
-    private class StripView(context: Context, private val horizontal: Boolean, private val darkAtStart: Boolean) : View(context) {
+    private class StripView(context: Context, private var horizontal: Boolean, private var darkAtStart: Boolean) : View(context) {
         private val paint = Paint()
         private var nearAlpha = 0f
         private var farAlpha = 0f
+
+        fun setLayout(horizontal: Boolean, nearAtStart: Boolean) {
+            if (this.horizontal == horizontal && this.darkAtStart == nearAtStart) return
+            this.horizontal = horizontal
+            this.darkAtStart = nearAtStart
+            rebuild()
+            invalidate()
+        }
 
         fun setDarkening(near: Float, far: Float) {
             if (near == nearAlpha && far == farAlpha) return

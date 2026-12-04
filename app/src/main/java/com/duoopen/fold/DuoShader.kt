@@ -18,6 +18,19 @@ data class FoldLine(
     val movingSide: Int? = null,
 )
 
+/**
+ * Whole-screen 2D tilt state for phone-tilt mode.
+ *
+ * @param tiltDegrees pane tilt magnitude in degrees (0 = clear, up to [DuoShader.MAX_TILT]).
+ * @param dirX unit vector X in screen pixel coords pointing toward the frosted edge.
+ * @param dirY unit vector Y in screen pixel coords pointing toward the frosted edge.
+ */
+data class ScreenTilt(
+    val tiltDegrees: Float = 0f,
+    val dirX: Float = 1f,
+    val dirY: Float = 0f,
+)
+
 /** Shared glue for res/raw/duo_unfold.agsl — used by the app, wallpaper and overlay. */
 object DuoShader {
     /** Pane tilt cap; beyond this the kernel is mostly black anyway. */
@@ -25,6 +38,12 @@ object DuoShader {
 
     /** Pane tilts below this draw the plain image (effect visually off). */
     const val FLAT_EPSILON = 0.05f
+
+    /**
+     * Physical phone tilt deadzone in degrees: tiny hand tremor below this
+     * keeps the screen completely crisp.
+     */
+    const val TILT_DEADZONE_DEG = 5f
 
     /**
      * Hinge angle treated as fully flat. Real hinges rest short of 180° (the
@@ -105,6 +124,19 @@ object DuoShader {
         return (eased * MAX_TILT * config.intensity).coerceIn(0f, MAX_TILT)
     }
 
+    /**
+     * Maps a physical phone tilt angle (degrees from neutral) to the shader's
+     * pane tilt: zero inside [TILT_DEADZONE_DEG], scaling cleanly up to
+     * [MAX_TILT] at [DuoConfig.tiltSensitivityDeg] and scaled by [DuoConfig.intensity].
+     */
+    fun tiltForPhoneTilt(rawAngleDeg: Float, config: DuoConfig): Float {
+        if (!rawAngleDeg.isFinite()) return 0f
+        val fullAt = config.tiltSensitivityDeg.coerceIn(TILT_DEADZONE_DEG + 5f, 75f)
+        val excess = (rawAngleDeg - TILT_DEADZONE_DEG).coerceAtLeast(0f)
+        val progress = (excess / (fullAt - TILT_DEADZONE_DEG)).coerceIn(0f, 1f)
+        return (progress * MAX_TILT * config.intensity).coerceIn(0f, MAX_TILT)
+    }
+
     fun tiltFor(hingeDegrees: Float, config: DuoConfig, innerPanel: Boolean, swapHinge: Float = HingeProfile.swapHingeOr(PANEL_ON_HINGE)): Float =
         if (hingeDegrees.isNaN()) 0f
         else if (innerPanel) tiltForHinge(hingeDegrees, config, swapHinge)
@@ -148,6 +180,8 @@ object DuoShader {
     ) {
         shader.setFloatUniform("resolution", width, height)
         shader.setFloatUniform("tiltDegrees", tiltDegrees)
+        shader.setFloatUniform("tiltMode", 0f)
+        shader.setFloatUniform("tiltDir", 1f, 0f)
         shader.setFloatUniform("eyeDistancePx", config.eyeDistanceMm * pxPerMm)
         shader.setFloatUniform("hingePos", fold.position)
         shader.setFloatUniform("eyeX", fold.eyePos)
@@ -156,6 +190,31 @@ object DuoShader {
         shader.setFloatUniform("blurSpread", config.blurSpread)
         // Blur radius is in device px; renormalize the per-px darkening from the
         // original's ~6 px/mm so dense panels don't crush to black.
+        shader.setFloatUniform("darkening", config.darkening * REFERENCE_PX_PER_MM / pxPerMm)
+    }
+
+    /** Whole-screen 2D phone-tilt mode: glass tilts along [screenTilt]'s screen-space direction. */
+    fun setTiltUniforms(
+        shader: RuntimeShader,
+        width: Float,
+        height: Float,
+        screenTilt: ScreenTilt,
+        config: DuoConfig,
+        pxPerMm: Float,
+    ) {
+        val len = kotlin.math.hypot(screenTilt.dirX, screenTilt.dirY)
+        val ux = if (len > 1e-4f) screenTilt.dirX / len else 1f
+        val uy = if (len > 1e-4f) screenTilt.dirY / len else 0f
+        shader.setFloatUniform("resolution", width, height)
+        shader.setFloatUniform("tiltDegrees", screenTilt.tiltDegrees)
+        shader.setFloatUniform("tiltMode", 1f)
+        shader.setFloatUniform("tiltDir", ux, uy)
+        shader.setFloatUniform("eyeDistancePx", config.eyeDistanceMm * pxPerMm)
+        shader.setFloatUniform("hingePos", 0f)
+        shader.setFloatUniform("eyeX", width * 0.5f)
+        shader.setFloatUniform("axisSwap", 0f)
+        shader.setFloatUniform("paneSide", 1f)
+        shader.setFloatUniform("blurSpread", config.blurSpread)
         shader.setFloatUniform("darkening", config.darkening * REFERENCE_PX_PER_MM / pxPerMm)
     }
 }

@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import com.duoopen.fold.DuoShader
 import com.duoopen.fold.FoldLine
+import com.duoopen.fold.ScreenTilt
 import com.duoopen.settings.DuoConfig
 import com.duoopen.settings.DuoSettings
 import kotlin.math.ceil
@@ -37,13 +38,21 @@ class FoldOverlayView(
     private val flat = FlatView(context, snapshot)
 
     var tilt: Float
-        get() = fold.tilt
+        get() = fold.screenTilt?.tiltDegrees ?: fold.tilt
         set(value) {
+            fold.screenTilt = null
             fold.tilt = value
             val useFold = value >= DuoShader.FLAT_EPSILON
             fold.visibility = if (useFold) VISIBLE else INVISIBLE
             flat.visibility = if (useFold) INVISIBLE else VISIBLE
         }
+
+    fun setScreenTilt(value: ScreenTilt) {
+        fold.screenTilt = value
+        val useFold = value.tiltDegrees >= DuoShader.FLAT_EPSILON
+        fold.visibility = if (useFold) VISIBLE else INVISIBLE
+        flat.visibility = if (useFold) INVISIBLE else VISIBLE
+    }
 
     var config: DuoConfig
         get() = fold.config
@@ -137,6 +146,14 @@ class FoldOverlayView(
                 }
             }
 
+        var screenTilt: ScreenTilt? = null
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             matrix.setScale(w / snapshot.width.toFloat(), h / snapshot.height.toFloat())
             image.setLocalMatrix(matrix)
@@ -151,8 +168,13 @@ class FoldOverlayView(
             if (fold == null) {
                 paint.shader = image
             } else {
-                val line = foldLine?.invoke(w, h, config) ?: DuoShader.centeredFold(w, h, config.foldSplitsLong)
-                DuoShader.setUniforms(fold, w, h, tilt, config, pxPerMm, line)
+                val st = screenTilt
+                if (st != null) {
+                    DuoShader.setTiltUniforms(fold, w, h, st, config, pxPerMm)
+                } else {
+                    val line = foldLine?.invoke(w, h, config) ?: DuoShader.centeredFold(w, h, config.foldSplitsLong)
+                    DuoShader.setUniforms(fold, w, h, tilt, config, pxPerMm, line)
+                }
                 fold.setInputShader("content", image)
                 paint.shader = fold
             }

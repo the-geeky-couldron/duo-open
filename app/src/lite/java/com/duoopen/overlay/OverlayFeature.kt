@@ -20,6 +20,8 @@ object OverlayFeature {
 
     fun playDemo(): Boolean = false
 
+    fun recenterTilt() = Unit
+
     val shizukuStatus: StateFlow<String> = MutableStateFlow("Not part of the lite edition.")
     fun shizukuReady(): Boolean = false
     fun shizukuInstalled(): Boolean = false

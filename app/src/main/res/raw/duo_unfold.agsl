@@ -15,6 +15,9 @@
 //
 // Uniforms:
 // - tiltDegrees: per-pane tilt, 0 = flat (effect off).
+// - tiltMode: 0 = hinge-split foldable fold, 1 = whole-screen 2D edge tilt.
+// - tiltDir: unit vector in screen px coords pointing toward the frosted edge
+//   (used when tiltMode > 0.5).
 // - hingePos: hinge line position in px along the split axis.
 // - axisSwap: 0 = hinge is a vertical line (splits x), 1 = horizontal (splits y).
 // - paneSide: which half moves: -1 = left (top), +1 = right (bottom), 0 = both.
@@ -29,6 +32,8 @@
 uniform shader content;
 uniform float2 resolution;
 uniform float tiltDegrees;
+uniform float tiltMode;
+uniform float2 tiltDir;
 uniform float eyeDistancePx;
 uniform float hingePos;
 uniform float eyeX;      // eye position along the split axis (hinge for a split screen, center for a single pane)
@@ -49,37 +54,67 @@ half4 main(float2 fragCoord) {
         return content.eval(fragCoord);
     }
 
-    // Work in a frame where the hinge is always a vertical line at x = hingePos.
-    float2 p = mix(fragCoord, fragCoord.yx, axisSwap);
-    float2 size = mix(resolution, resolution.yx, axisSwap);
+    float2 hit;
+    float gap;
 
-    float side = mix(-1.0, 1.0, step(hingePos, p.x)); // -1 left pane, +1 right pane
-    if (paneSide * side < -0.5) {
-        return content.eval(fragCoord); // the half held still stays flat
+    if (tiltMode > 0.5) {
+        // Whole-screen single glass pane tilted along `tiltDir`. The edge/corner
+        // furthest in `-tiltDir` stays crisp on the UI plane; separation grows
+        // along `tiltDir`, scaled to the short display side so vertical and
+        // diagonal tilts match the feel of horizontal tilts on tall phones.
+        float2 u = tiltDir;
+        float minProj = min(0.0, resolution.x * u.x) + min(0.0, resolution.y * u.y);
+        float span = resolution.x * abs(u.x) + resolution.y * abs(u.y);
+        float scale = min(resolution.x, resolution.y) / max(span, 1.0);
+        float d = max(dot(fragCoord, u) - minProj, 0.0) * scale;
+
+        float2 glass = fragCoord - u * (d * (1.0 - cos(tilt)));
+        gap = d * sin(tilt);
+        float2 eye = resolution * 0.5;
+
+        float depth = eyeDistancePx - gap;
+        if (depth <= 1e-3) {
+            return half4(0.0, 0.0, 0.0, 1.0);
+        }
+        hit = eye + (glass - eye) * (eyeDistancePx / depth);
+
+        float radiusCheck = blurSpread * gap;
+        if (hit.x < -radiusCheck || hit.y < -radiusCheck ||
+            hit.x > resolution.x + radiusCheck || hit.y > resolution.y + radiusCheck) {
+            return half4(0.0, 0.0, 0.0, 1.0);
+        }
+    } else {
+        // Work in a frame where the hinge is always a vertical line at x = hingePos.
+        float2 p = mix(fragCoord, fragCoord.yx, axisSwap);
+        float2 size = mix(resolution, resolution.yx, axisSwap);
+
+        float side = mix(-1.0, 1.0, step(hingePos, p.x)); // -1 left pane, +1 right pane
+        if (paneSide * side < -0.5) {
+            return content.eval(fragCoord); // the half held still stays flat
+        }
+        float d = abs(p.x - hingePos);                     // distance from hinge along the glass
+
+        // Glass rotated `tilt` around the hinge line, outer edge rising toward the viewer.
+        float2 glass = float2(hingePos + side * d * cos(tilt), p.y);
+        gap = d * sin(tilt);
+        float2 eye = float2(eyeX, size.y * 0.5);
+
+        // Ray eye -> glass pixel, continued to the UI plane z = 0.
+        float depth = eyeDistancePx - gap;
+        if (depth <= 1e-3) {
+            return half4(0.0, 0.0, 0.0, 1.0);
+        }
+        float2 hitS = eye + (glass - eye) * (eyeDistancePx / depth);
+
+        float radiusCheck = blurSpread * gap;
+        if (hitS.x < -radiusCheck || hitS.y < -radiusCheck ||
+            hitS.x > size.x + radiusCheck || hitS.y > size.y + radiusCheck) {
+            return half4(0.0, 0.0, 0.0, 1.0);
+        }
+        hit = mix(hitS, hitS.yx, axisSwap);
     }
-    float d = abs(p.x - hingePos);                     // distance from hinge along the glass
-
-    // Glass rotated `tilt` around the hinge line, outer edge rising toward the viewer.
-    float2 glass = float2(hingePos + side * d * cos(tilt), p.y);
-    float gap = d * sin(tilt);
-    float2 eye = float2(eyeX, size.y * 0.5);
-
-    // Ray eye -> glass pixel, continued to the UI plane z = 0.
-    float depth = eyeDistancePx - gap;
-    if (depth <= 1e-3) {
-        return half4(0.0, 0.0, 0.0, 1.0);
-    }
-    float2 hitS = eye + (glass - eye) * (eyeDistancePx / depth);
 
     float radius = blurSpread * gap;
-
-    // Whole blur kernel misses the UI: black.
-    if (hitS.x < -radius || hitS.y < -radius ||
-        hitS.x > size.x + radius || hitS.y > size.y + radius) {
-        return half4(0.0, 0.0, 0.0, 1.0);
-    }
-
-    float2 hit = mix(hitS, hitS.yx, axisSwap);
 
     // Frosted glass absorbs: dim in proportion to how much it scatters.
     float atten = max(1.0 - darkening * radius, 0.0);
