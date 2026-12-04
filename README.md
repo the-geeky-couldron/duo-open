@@ -277,8 +277,9 @@ release build uses the debug key.
 **GitHub Actions (`.github/workflows/build.yml`):** Automatically runs the unit
 tests and builds both `DuoOpen-full.apk` and `DuoOpen-lite.apk` on every push
 to `main`/`master`, pull request, version tag (`v*`), or manual dispatch. APKs
-are uploaded as the `duo-open-apks` workflow artifact, and pushing a `v*` tag
-also publishes them to a GitHub Release. Optionally set repository secrets
+are uploaded as the `duo-open-apks` workflow artifact, and pushes to `main`
+automatically publish/update the **Latest Build** GitHub Release (pushing a
+`v*` tag creates a versioned release). Optionally set repository secrets
 `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` to sign
 CI builds with your release keystore.
 
