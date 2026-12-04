@@ -1,48 +1,82 @@
 # Duo Open
 
-The iPhone "Duo" frosted-glass fold, playing system-wide on a book-style
-foldable as you open and close it. Driven by the real hinge angle — no root.
-Built and tested on the OnePlus Open; should work on other Android 13+
-foldables with a hinge sensor (Pixel Fold, Galaxy Z Fold, OPPO Find N…) but
-those are untested — reports welcome.
+The iPhone "Duo" frosted-glass effect, playing system-wide or as a live
+wallpaper on **any Android 13+ phone** — driven by **tilting the phone left or
+right** on standard (non-foldable) phones, or by the **real hinge angle** on
+book-style foldables — no root.
 
-Based on the AGSL shader from
+Forked from [marcoazeem/duo-open](https://github.com/marcoazeem/duo-open) and
+based on the AGSL shader from
 [Atomicx7/Duo-animation](https://github.com/Atomicx7/Duo-animation).
 
 ## What it does
 
-Each half of the screen acts as a pane of frosted glass hinged at the crease.
-While the phone is partly folded the moving half is blurred and darkened by
-how far it is from flat; as the hinge reaches 180° the picture settles into
-focus. Both panels take part: the cover screen frosts in from closed until
-the inner screen takes over (~20° on the OnePlus Open, ~85° on a Galaxy Z
-Fold — the app learns where your phone does it), then the inner screen picks
-up fully frosted and clears. Closing plays it in reverse.
+- **Phone tilt mode (default on non-foldables, optional on foldables):** The
+  whole screen acts as a single pane of frosted glass. Tilting the phone **left
+  or right** sweeps frost, darkening, and perspective in from the tilted edge;
+  returning upright settles smoothly back into focus. Forward/backward
+  (topwise) pitching and in-plane rotation are ignored, so raising or lowering
+  your phone never triggers false frost.
+- **Hinge mode (default on foldables):** Each half of the screen acts as a pane
+  of frosted glass hinged at the crease. While the phone is partly folded the
+  moving half is blurred and darkened by how far it is from flat; as the hinge
+  reaches 180° the picture settles into focus. Both panels take part: the cover
+  screen frosts in from closed until the inner screen takes over (~20° on the
+  OnePlus Open, ~85° on a Galaxy Z Fold — the app learns where your phone does
+  it), then the inner screen picks up fully frosted and clears. Closing plays
+  it in reverse.
 
 It works over *everything* — your own wallpaper, icons, widgets, the lock
 screen, whatever app is open — because it runs as an accessibility service
-that draws a touch-transparent overlay above every window, tracking the
-hinge. There's also a plain live wallpaper mode if you'd rather not enable an
-accessibility service.
+that draws a touch-transparent overlay above every window. There's also a plain
+live wallpaper mode if you'd rather not enable an accessibility service (works
+on both slab phones and foldables).
 
-Two ways to draw the whole-screen fold (**Tune → How it's drawn**):
+Two ways to draw the whole-screen effect (**Tune → How it's drawn**):
 
-- **Snapshot** (default): one screenshot per fold phase, bent through the
-  shader. Smooth frost gradient, darkening and the perspective bend at the far
-  edge — but the picture is frozen while it plays, and a panel that has just
-  switched on can't be captured for ~0.4 s (see the next section).
+- **Snapshot** (default): captures the screen when motion starts and bends it
+  through the shader. Smooth frost gradient, darkening and the perspective bend
+  at the far edge — though the picture is frozen while it plays unless Shizuku
+  fast live capture is enabled (and on foldables, a panel that has just
+  switched on can't be captured for ~0.4 s; see below).
 - **Live blur**: no screenshot at all. The system's own window blur
   (SurfaceFlinger cross-window blur, the thing behind the notification shade)
   is applied to the live screen through a handful of strip windows, each
-  blurred by the radius the shader would use at that distance from the
-  crease, with the darkening painted on top. Starts the instant a phase
-  begins, content keeps moving underneath, no capture rate limit. The frost
-  is stepped rather than smooth and there's no perspective bend. Needs window
-  blur enabled on the device (`WindowManager.isCrossWindowBlurEnabled`); the
-  chip is greyed out otherwise, and battery saver can switch blur off
-  system-wide.
+  blurred by the radius the shader would use at that distance from the crisp
+  edge/crease, with the darkening painted on top. Starts instantly, content
+  keeps moving underneath, no capture rate limit. The frost is stepped rather
+  than smooth and there's no perspective bend. Needs window blur enabled on the
+  device (`WindowManager.isCrossWindowBlurEnabled`); the chip is greyed out
+  otherwise, and battery saver can switch blur off system-wide.
 
-## One screen at a time vs. both screens on
+## How phone tilting works
+
+On devices without a hinge sensor, **Tune → What drives it** defaults to **Auto**
+(which automatically selects **Phone tilt**). Foldable owners can also switch
+between **Hinge** and **Phone tilt** anytime.
+
+- **Left/right roll only:** Tracks side-to-side roll relative to your current
+  holding angle via `TYPE_GAME_ROTATION_VECTOR` (gyro + accelerometer, immune
+  to magnetic interference), with automatic fallbacks to
+  `TYPE_ROTATION_VECTOR`, `TYPE_GRAVITY`, and low-pass `TYPE_ACCELEROMETER`.
+  Using orientation quaternions means rolling left or right works identically
+  whether the phone lies flat on a desk, is angled in your hand, or is held
+  completely vertically.
+- **Topwise pitch & spin ignored:** Swing-twist decomposition (`fold/TiltTracker.kt`)
+  absorbs forward/backward (top/bottom) pitching and in-plane Z-spin into the
+  neutral baseline so normal posture adjustments or rotating into landscape
+  never cause phantom frost or drift.
+- **Deadzone & auto-recenter:** Small hand micro-movements (~5°) keep the
+  screen completely crisp. While actively tilting, the baseline stays locked so
+  returning upright lands cleanly at 0° without opposite-edge overshoot; holding
+  still at a new angle smoothly adopts that pose as clear (**Tune →
+  Auto-recenter**, plus one-tap **Recenter** in the preview or Tune sheet).
+- **Battery friendly:** Continuous motion sensors only run while actively
+  needed — while the app preview is open, while the live wallpaper is visible,
+  or (in whole-screen mode) while the screen is interactive. Sensors unregister
+  immediately when the screen switches off or the wallpaper is hidden.
+
+## One screen at a time vs. both screens on (foldables)
 
 This matters more than anything else for how the effect looks, so it's worth
 understanding before you judge it.
@@ -94,21 +128,23 @@ got an engine and when each captured.
 
 ## Install
 
-Two editions on the [Releases](../../releases) page:
+Two editions, available from [Releases](../../releases) or the latest
+[GitHub Actions](../../actions/workflows/build.yml) build artifacts
+(`duo-open-apks`):
 
-- **`DuoOpen-<version>.apk`** — full: system-wide fold (accessibility
-  service) plus the live wallpaper. Needs the restricted-settings dance below.
-- **`DuoOpen-<version>-lite.apk`** — wallpaper only. No accessibility
-  service is declared or compiled in, so Play Protect and restricted settings
-  never get involved; the fold plays on the home/lock-screen wallpaper and
-  icons stay sharp. Separate app id (`com.duoopen.lite`), so it installs
-  alongside the full edition.
+- **`DuoOpen-full.apk`** — full: whole-screen effect (accessibility service)
+  plus the live wallpaper. Needs the restricted-settings dance below.
+- **`DuoOpen-lite.apk`** — wallpaper only. No accessibility service is declared
+  or compiled in, so Play Protect and restricted settings never get involved;
+  the effect plays on the home/lock-screen wallpaper and icons stay sharp.
+  Separate app id (`com.duoopen.lite`), so it installs alongside the full
+  edition.
 
 Full edition:
 
-1. Download `DuoOpen-<version>.apk` and install it.
-2. Open **Duo Open** → **Tune** → **Turn on in Accessibility** → enable
-   *Duo Open full-screen fold*.
+1. Download `DuoOpen-full.apk` and install it.
+2. Open **Duo Open** → **Tune** → **Turn on** → enable *Duo Open full-screen
+   fold* in Accessibility.
    - Android 13+ blocks accessibility for sideloaded apps until you allow
      it. If the toggle is greyed out: tap it once so Android refuses you,
      then go to *Settings → Apps → Duo Open → ⋮ (top right) → Allow
@@ -118,29 +154,34 @@ Full edition:
      first if the option is missing.
    - Or skip the whole check by installing over USB — apps installed with
      `adb install` aren't restricted:
-     `adb uninstall com.duoopen; adb install DuoOpen-<version>.apk`
-3. Fold the phone partway and open it. **Tune → Test it now** replays the
-   effect without folding.
-4. Optional, recommended on Samsung: install [Shizuku](https://shizuku.rikka.app/),
-   start it (wireless debugging or a computer — once per boot), then
-   **Tune → Shizuku mode → Authorise**. See *Shizuku mode* below for what it
-   unlocks — on a Galaxy Z Fold, the real hinge angle instead of 0°/90°/180°,
-   with nothing else to set up.
+     `adb uninstall com.duoopen; adb install DuoOpen-full.apk`
+3. Tilt the phone left or right (or fold/open on a foldable). **Tune → Test**
+   replays the effect on demand.
+4. Optional: install [Shizuku](https://shizuku.rikka.app/), start it (wireless
+   debugging or a computer — once per boot), then **Tune → Shizuku mode →
+   Authorise**. See *Shizuku mode* below — enables fast live capture on any
+   phone (keeping content moving under the frosted glass) and continuous hinge
+   angles on Galaxy Z Folds.
 
-The **Tune** sheet has strength, frost, darkening, eye distance, which half
-moves (left/right/both), which edge the cover-screen frost comes from, the
-Shizuku switches, and a hinge simulator.
+The **Tune** sheet has **What drives it** (`Auto` / `Phone tilt` / `Hinge`),
+tilt range, auto-recenter, recenter, strength, frost, darkening, eye distance,
+foldable panel options (in Hinge mode), the Shizuku switches, and a tilt /
+hinge simulator.
 
-Wallpaper-only mode: **Set live wallpaper** in the app (home + lock screen).
-Only the wallpaper folds in that mode; icons stay sharp.
+Wallpaper-only mode: **Set wallpaper** in the app (home + lock screen). Works
+on any Android 13+ phone — only the wallpaper reacts in that mode while icons
+stay sharp.
 
 ## Privacy
 
-The accessibility service takes a screenshot of the display each time a fold
-phase starts and keeps it in memory only while the overlay is on screen.
-Nothing is stored, logged or sent anywhere; the app has no network
-permission. Screens the system marks secure (banking apps, DRM video) can't
-be captured and the effect simply doesn't play there.
+Motion sensors used in phone-tilt mode require no runtime permissions and are
+only read in memory while the preview, wallpaper, or screen is active.
+
+The accessibility service takes a screenshot of the display when an effect
+starts and keeps it in memory only while the overlay is on screen. Nothing is
+stored, logged or sent anywhere; the app has no network permission. Screens the
+system marks secure (banking apps, DRM video) can't be captured and the effect
+simply doesn't play there.
 
 With **Shizuku mode** on, a helper process running with ADB (shell)
 privileges does the capturing instead — again only into memory, only while
@@ -159,11 +200,19 @@ signal that decides which screen is lit. Nothing is sent anywhere.
 
 ## Known limits
 
-- On phones that light one panel at a time there is an unavoidable gap at
+- **Phone tilt on devices without a gyroscope:** Falls back to gravity /
+  accelerometer sensing, which tracks left/right roll when the phone is flat or
+  angled, but cannot observe turning around the vertical axis when the phone is
+  held completely vertically (90°).
+- **Static snapshot while holding a tilt:** In whole-screen Snapshot mode
+  without Live blur or Shizuku fast live capture, the overlay fades out after
+  holding still (~1 s) and recenters so the live screen is never stuck behind a
+  frozen screenshot.
+- On foldables that light one panel at a time there is an unavoidable gap at
   the panel swap, and on a fast flick the second phase may not appear at all
   — see *One screen at a time vs. both screens on* above.
-- If you stop partway (tent mode) the overlay fades out after ~0.7 s so the
-  live screen isn't hidden.
+- If you stop partway mid-fold (tent mode) the overlay fades out after ~0.7 s
+  so the live screen isn't hidden.
 - Reinstalling the app turns the accessibility service off again.
 - **Stops-only hinge sensors.** Galaxy Z Folds only let apps read three
   hinge positions — `hinge_angle` reports 0 / 90 / 180 (`resolution 90°`),
@@ -209,13 +258,14 @@ not straight from the last sensor event:
   ~0.7 s so the live screen shows; moving the hinge another ~6° brings it
   back with a fresh capture instead of leaving the rest of that fold bare.
 
-## Build
+## Build & CI
 
 ```
-./gradlew assembleFullDebug     # debug-signed, full edition
-./gradlew assembleLiteRelease   # wallpaper-only edition
-./gradlew assembleRelease       # both editions, signed with keystore.properties if present
-./gradlew testFullDebugUnitTest # JVM tests: hinge tracker, tilt mapping, Samsung log parser
+./gradlew assembleFullDebug      # debug-signed, full edition
+./gradlew assembleLiteRelease    # wallpaper-only edition
+./gradlew assembleRelease        # both editions, signed with keystore.properties if present
+./gradlew testFullDebugUnitTest  # JVM tests: tilt tracker, hinge tracker, shader mapping, Samsung log parser
+./gradlew testLiteDebugUnitTest  # JVM tests for the lite flavor
 ```
 The `full`/`lite` product flavors differ only by `src/full` (accessibility
 service, overlay, setup guide) and `src/lite` (stubs); everything else is
@@ -223,6 +273,14 @@ shared.
 Release signing reads `keystore.properties` in the project root
 (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`); without it the
 release build uses the debug key.
+
+**GitHub Actions (`.github/workflows/build.yml`):** Automatically runs the unit
+tests and builds both `DuoOpen-full.apk` and `DuoOpen-lite.apk` on every push
+to `main`/`master`, pull request, version tag (`v*`), or manual dispatch. APKs
+are uploaded as the `duo-open-apks` workflow artifact, and pushing a `v*` tag
+also publishes them to a GitHub Release. Optionally set repository secrets
+`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` to sign
+CI builds with your release keystore.
 
 Handy adb bits: enable the service with
 `adb shell settings put secure enabled_accessibility_services com.duoopen/com.duoopen.overlay.FoldOverlayService`,
@@ -232,12 +290,16 @@ watch it with `adb logcat -s DuoOverlay`.
 ## Layout
 
 ```
-app/src/main/res/raw/duo_unfold.agsl      fold shader (hinge line, moving side, eye)
+.github/workflows/build.yml               CI workflow: unit tests, APK builds, artifacts & tag releases
+app/src/main/res/raw/duo_unfold.agsl      frosted-glass shader (hinge split + whole-screen tilt modes)
 src/full/…/shell/DuoShellService.kt       Shizuku user service: display capture, Samsung hinge log reader
 src/full/…/shell/SamsungHingeLog.kt       parses the sensor-HAL and fold-wallpaper log lines
 src/full/…/shell/ShizukuBridge.kt         app side: state, permission, binder calls
 src/full/…/shell/SamsungAngleFeed.kt      feeds the shell reader's angles in; pings the fold wallpaper if set
-fold/DuoShader.kt                         uniforms, hinge→tilt mapping (swap angle), fold placement
+fold/DuoShader.kt                         uniforms, hinge & phone-tilt mapping, fold placement
+fold/TiltTracker.kt                       pure-Kotlin roll-only relative tilt tracker (pitch & Z-spin stripped)
+fold/PhoneTiltSource.kt                   IMU sensor picker (game rotation vector / gravity fallback) & report
+fold/VectorTiltFollower.kt                per-vsync Cartesian tilt smoother for left/right transitions
 fold/HingeAngleSource.kt                  hinge sensor picker, external feed, posture, estimate(), report
 fold/HingeTracker.kt                      carries the hinge between a sparse source's readings
 fold/HingeProfile.kt                      learned panel-swap angle, persisted
@@ -245,11 +307,11 @@ fold/DeviceStateFeed.kt                   fold posture from the hidden DeviceSta
 fold/TiltFollower.kt                      per-vsync ease; follows estimate() every frame
 fold/Panels.kt                            inner vs cover panel from the display mode
 overlay/OverlayFeature.kt                 per-flavor facade (full: the service; lite: stubs)
-src/full/…/overlay/FoldOverlayService.kt  accessibility service: one engine per lit display
-src/full/…/overlay/PanelEngine.kt         per-display fold: screenshot + overlay + hinge tracking
+src/full/…/overlay/FoldOverlayService.kt  accessibility service: one engine per lit display, screen-on IMU gating
+src/full/…/overlay/PanelEngine.kt         per-display effect: capture + overlay + hinge or phone-tilt tracking
 src/full/…/overlay/FoldSurface.kt         snapshot surface, or live-blur strip windows
 src/full/…/overlay/FoldOverlayView.kt     draws the snapshot through the shader (half-res layer)
-wallpaper/DuoWallpaperService.kt          live wallpaper engine
+wallpaper/DuoWallpaperService.kt          live wallpaper engine (phone tilt on any screen, or foldable hinge)
 wallpaper/WallpaperImage.kt               picked image / generated default
 ui/                                       Compose app: preview, Tune sheet, restricted-settings guide
 settings/DuoSettings.kt                   shared tuning (SharedPreferences + StateFlow)
@@ -341,6 +403,9 @@ to the accessibility screenshot, the public sensor and the fold posture.
 
 ## Credits
 
+- **[marcoazeem/duo-open](https://github.com/marcoazeem/duo-open)** (MIT) —
+  the upstream foldable Duo Open app this fork extends with non-foldable
+  phone-tilt support and automated APK builds.
 - **[Atomicx7/Duo-animation](https://github.com/Atomicx7/Duo-animation)** —
   the frosted-glass fold shader (Metal → AGSL port) this project started from.
 - **[joeconsorti/duo-fold-live](https://github.com/joeconsorti/duo-fold-live)**

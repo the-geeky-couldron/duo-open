@@ -37,9 +37,9 @@ import kotlinx.coroutines.cancel
  * Works in two input modes:
  * - **Hinge mode** (foldables): runs one [PanelEngine] per lit built-in panel
  *   tracking the hinge angle (and display swaps on one-panel-at-a-time phones).
- * - **Phone tilt mode** (any phone — slab or foldable): tracks relative 2D
- *   phone tilt while the screen is on and stops the motion sensor the instant
- *   the screen switches off.
+ * - **Phone tilt mode** (any phone — slab or foldable): tracks relative
+ *   left/right phone tilt while the screen is on and stops the motion sensor
+ *   the instant the screen switches off.
  */
 class FoldOverlayService : AccessibilityService() {
 

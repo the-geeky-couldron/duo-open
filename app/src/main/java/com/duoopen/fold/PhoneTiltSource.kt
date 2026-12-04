@@ -12,8 +12,8 @@ import android.view.Surface
 import kotlin.math.exp
 
 /**
- * Reads the phone's motion sensors and delivers relative 2D screen tilt via
- * [TiltTracker]. Works on any Android phone — foldable or slab — with zero
+ * Reads the phone's motion sensors and delivers relative left/right phone roll
+ * via [TiltTracker]. Works on any Android phone — foldable or slab — with zero
  * runtime permissions.
  *
  * Picks the best available sensor automatically:

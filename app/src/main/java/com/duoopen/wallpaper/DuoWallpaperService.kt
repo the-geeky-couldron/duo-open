@@ -29,8 +29,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * Live wallpaper that plays the Duo frosted-glass effect driven either by a
- * foldable's hinge angle (on the inner panel) or by tilting the phone in any
- * direction (on any phone — slab or foldable).
+ * foldable's hinge angle (on the inner panel) or by tilting the phone left or
+ * right (on any phone — slab or foldable).
  *
  * Draws only on motion / surface changes (no idle frames), stops the motion
  * sensor whenever the wallpaper isn't visible, and steps aside while the
